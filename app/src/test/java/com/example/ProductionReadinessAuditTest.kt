@@ -30,7 +30,7 @@ class ProductionReadinessAuditTest {
 
     @Test
     fun `application identity and launcher icon resources are properly configured`() {
-        assertEquals("com.pdfscan.document.scanner", BuildConfig.APPLICATION_ID)
+        assertEquals("com.pdfscan.borok", BuildConfig.APPLICATION_ID)
         assertEquals("PDF Scan", context.getString(R.string.app_name))
         assertNotEquals(0, R.mipmap.ic_launcher)
         assertNotEquals(0, R.mipmap.ic_launcher_round)

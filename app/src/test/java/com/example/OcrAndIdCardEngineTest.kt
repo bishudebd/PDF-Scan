@@ -217,7 +217,7 @@ class OcrAndIdCardEngineTest {
         assertTrue(PrivacyGuard.containsSensitiveIdentityText("Permanent Account Number: ABCDE1234F"))
         assertTrue(PrivacyGuard.detectSensitiveLabels("Aadhaar 2345 6789 0123 & PAN ABCDE1234F").containsAll(listOf("Aadhaar", "PAN")))
         assertFalse(PrivacyGuard.containsSensitiveIdentityText("Grocery receipt total Rs 450"))
-        assertTrue(PrivacyGuard.isIdentityDocument("/data/user/0/com.pdfscan.document.scanner/files/secure_id_docs/id_1/card.pdf"))
-        assertFalse(PrivacyGuard.isIdentityDocument("/data/user/0/com.pdfscan.document.scanner/files/documents/doc_1/notes.pdf", "Lecture Notes"))
+        assertTrue(PrivacyGuard.isIdentityDocument("/data/user/0/com.pdfscan.borok/files/secure_id_docs/id_1/card.pdf"))
+        assertFalse(PrivacyGuard.isIdentityDocument("/data/user/0/com.pdfscan.borok/files/documents/doc_1/notes.pdf", "Lecture Notes"))
     }
 }
