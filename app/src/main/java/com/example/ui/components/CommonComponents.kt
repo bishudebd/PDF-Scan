@@ -26,9 +26,13 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DriveFileMove
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Verified
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -38,12 +42,17 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.foundation.layout.widthIn
+import kotlin.math.roundToInt
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -66,6 +75,7 @@ import com.example.R
 import com.example.data.local.FolderEntity
 import com.example.data.local.ScannedDocumentEntity
 import com.example.engine.FileShareHelper
+import com.example.engine.PrivacyGuard
 import com.example.ui.theme.AccentEmerald
 import com.example.ui.theme.CobaltBlue
 import com.example.ui.theme.CobaltBlueSoft
@@ -83,6 +93,13 @@ fun DocumentListCard(
     modifier: Modifier = Modifier
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
+    var showPrivacyShareConfirm by remember { mutableStateOf(false) }
+    val isPrivateId = remember(document.pdfPath, document.title, document.ocrText) {
+        PrivacyGuard.isIdentityDocument(document.pdfPath, document.title, document.ocrText)
+    }
+    val triggerShare = {
+        if (isPrivateId) showPrivacyShareConfirm = true else onShare()
+    }
 
     Card(
         modifier = modifier
@@ -179,7 +196,7 @@ fun DocumentListCard(
             }
 
             IconButton(
-                onClick = onShare,
+                onClick = triggerShare,
                 modifier = Modifier.testTag("share_doc_${document.id}")
             ) {
                 Icon(
@@ -225,7 +242,7 @@ fun DocumentListCard(
                         leadingIcon = { Icon(Icons.Filled.Share, null) },
                         onClick = {
                             menuExpanded = false
-                            onShare()
+                            triggerShare()
                         }
                     )
                     DropdownMenuItem(
@@ -241,6 +258,18 @@ fun DocumentListCard(
                 }
             }
         }
+    }
+
+    if (showPrivacyShareConfirm) {
+        PrivacyConsentDialog(
+            actionLabel = "Share Identity Document",
+            detectedItems = PrivacyGuard.detectSensitiveLabels(document.title + " " + document.ocrText),
+            onDismiss = { showPrivacyShareConfirm = false },
+            onConfirm = {
+                showPrivacyShareConfirm = false
+                onShare()
+            }
+        )
     }
 }
 
@@ -418,35 +447,120 @@ fun EmptyDocumentsView(
 @Composable
 fun ProcessingOverlay(
     visible: Boolean,
-    label: String
+    label: String,
+    progress: Float? = null
 ) {
     if (!visible) return
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.45f))
+            .background(Color.Black.copy(alpha = 0.48f))
             .clickable(enabled = false) {},
         contentAlignment = Alignment.Center
     ) {
         Surface(
             shape = RoundedCornerShape(20.dp),
             color = MaterialTheme.colorScheme.surface,
-            shadowElevation = 8.dp
+            shadowElevation = 8.dp,
+            modifier = Modifier
+                .padding(horizontal = 32.dp)
+                .widthIn(min = 240.dp, max = 340.dp)
         ) {
             Column(
-                modifier = Modifier.padding(horizontal = 28.dp, vertical = 24.dp),
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 22.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                CircularProgressIndicator(color = CobaltBlue)
+                if (progress != null) {
+                    val clamped = progress.coerceIn(0f, 1f)
+                    val pct = (clamped * 100f).roundToInt()
+                    Text(
+                        text = "$pct%",
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = CobaltBlue
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    LinearProgressIndicator(
+                        progress = { clamped },
+                        color = CobaltBlue,
+                        trackColor = CobaltBlueSoft,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(8.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                    )
+                } else {
+                    CircularProgressIndicator(color = CobaltBlue)
+                }
                 Spacer(modifier = Modifier.height(14.dp))
                 Text(
                     text = label.ifBlank { "Processing…" },
                     style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurface
+                    color = MaterialTheme.colorScheme.onSurface,
+                    textAlign = TextAlign.Center
                 )
             }
         }
     }
+}
+
+@Composable
+fun PdfPasswordPromptDialog(
+    fileName: String,
+    errorText: String? = null,
+    onDismiss: () -> Unit,
+    onSubmitPassword: (String) -> Unit
+) {
+    var password by remember { mutableStateOf("") }
+    var visible by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(Icons.Filled.Lock, contentDescription = null, tint = CobaltBlue) },
+        title = { Text("Password-Protected PDF", style = MaterialTheme.typography.titleLarge) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "\"$fileName\" is encrypted. Enter its password to unlock and continue.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    singleLine = true,
+                    label = { Text("PDF Password") },
+                    visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { visible = !visible }) {
+                            Icon(
+                                imageVector = if (visible) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                contentDescription = if (visible) "Hide password" else "Show password"
+                            )
+                        }
+                    },
+                    isError = errorText != null,
+                    supportingText = errorText?.let { err -> { Text(err) } },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("pdf_password_input")
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSubmitPassword(password) },
+                enabled = password.isNotEmpty(),
+                modifier = Modifier.testTag("pdf_password_unlock_button")
+            ) {
+                Text("Unlock")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
 }
 
 @Composable
@@ -666,3 +780,94 @@ fun CreateEditFolderDialog(
         }
     )
 }
+
+@Composable
+fun PrivacyDeviceOnlyBadge(
+    text: String = "Stored Privately on Device · Never Sent to AI",
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = AccentEmerald.copy(alpha = 0.11f),
+        border = BorderStroke(1.dp, AccentEmerald.copy(alpha = 0.30f)),
+        modifier = modifier
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Security,
+                contentDescription = null,
+                tint = AccentEmerald,
+                modifier = Modifier.size(18.dp)
+            )
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = AccentEmerald
+            )
+        }
+    }
+}
+
+/**
+ * Explicit user-permission confirmation dialog shown before exporting or sharing
+ * identity documents (Aadhaar, PAN, Passport, Voter ID, Driving Licence) or sensitive OCR text.
+ */
+@Composable
+fun PrivacyConsentDialog(
+    actionLabel: String,
+    detectedItems: List<String> = emptyList(),
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit
+) {
+    val detectedLine = if (detectedItems.isNotEmpty()) {
+        "Detected identity details: ${detectedItems.joinToString(", ")}.\n\n"
+    } else {
+        ""
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Filled.Security,
+                contentDescription = null,
+                tint = CobaltBlue,
+                modifier = Modifier.size(28.dp)
+            )
+        },
+        title = {
+            Text(
+                text = "Confirm $actionLabel",
+                style = MaterialTheme.typography.titleLarge
+            )
+        },
+        text = {
+            Text(
+                text = "${detectedLine}PDF Scan stores identity documents securely on your device only and never uploads them or sends them to any AI service.\n\nDo you give permission to proceed with \"$actionLabel\" outside the app?",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                modifier = Modifier.testTag("privacy_consent_confirm_button")
+            ) {
+                Text("Allow & Proceed")
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("privacy_consent_cancel_button")
+            ) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+

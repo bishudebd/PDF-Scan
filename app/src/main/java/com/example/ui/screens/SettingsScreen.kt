@@ -468,12 +468,7 @@ internal object SettingsSystemActions {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         try {
-            if (intent.resolveActivity(context.packageManager) != null) {
-                context.startActivity(intent)
-            } else {
-                copyTextToClipboard(context, "Support Email", aboutInfo.founder.contactEmail)
-                onFallbackCopied()
-            }
+            context.startActivity(intent)
         } catch (_: Exception) {
             copyTextToClipboard(context, "Support Email", aboutInfo.founder.contactEmail)
             onFallbackCopied()

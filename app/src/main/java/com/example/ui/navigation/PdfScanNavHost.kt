@@ -39,7 +39,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -57,6 +56,7 @@ import com.example.ui.screens.CropEditScreen
 import com.example.ui.screens.EnhanceScreen
 import com.example.ui.screens.FoldersScreen
 import com.example.ui.screens.HomeDashboardScreen
+import com.example.ui.screens.IdCardScannerScreen
 import com.example.ui.screens.MyDocumentsScreen
 import com.example.ui.screens.OnboardingScreen
 import com.example.ui.screens.PdfPreviewScreen
@@ -67,6 +67,7 @@ import com.example.ui.screens.SplashScreen
 import com.example.ui.theme.CobaltBlue
 import com.example.ui.theme.CobaltBlueSoft
 import com.example.ui.viewmodel.ActivePdfTool
+import com.example.ui.viewmodel.IdCardScannerViewModel
 import com.example.ui.viewmodel.MainViewModel
 import com.example.ui.viewmodel.PdfPreviewViewModel
 import com.example.ui.viewmodel.PdfToolsViewModel
@@ -87,6 +88,7 @@ object Routes {
     const val SETTINGS_ABOUT = "settings_about"
     const val SETTINGS_PRIVACY_POLICY = "settings_privacy_policy"
     const val CAMERA_SCANNER = "camera_scanner"
+    const val ID_CARD_SCANNER = "id_card_scanner"
     const val CROP_EDIT = "crop_edit"
     const val ENHANCE = "enhance"
     const val PDF_PREVIEW = "pdf_preview/{documentId}"
@@ -110,6 +112,7 @@ fun PdfScanNavHost(
     val navController = rememberNavController()
     val scannerViewModel: ScannerEditorViewModel = viewModel(factory = ScannerEditorViewModel.factory(container))
     val toolsViewModel: PdfToolsViewModel = viewModel(factory = PdfToolsViewModel.factory(container))
+    val idCardViewModel: IdCardScannerViewModel = viewModel(factory = IdCardScannerViewModel.factory(container))
 
     val userSettings by mainViewModel.userSettings.collectAsStateWithLifecycle()
     val recentDocs by mainViewModel.recentDocuments.collectAsStateWithLifecycle()
@@ -145,6 +148,11 @@ fun PdfScanNavHost(
         navController.navigate(Routes.CAMERA_SCANNER)
     }
 
+    fun openIdCardScanner() {
+        idCardViewModel.resetSession()
+        navController.navigate(Routes.ID_CARD_SCANNER)
+    }
+
     fun launchPhotoPicker() {
         importImagesLauncher.launch(
             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -154,7 +162,7 @@ fun PdfScanNavHost(
     fun openTool(tool: ActivePdfTool, docId: Long? = null) {
         toolsViewModel.selectTool(tool, docId)
         navController.navigate(Routes.TOOLS) {
-            popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+            popUpTo(Routes.HOME) { saveState = true }
             launchSingleTop = true
             restoreState = true
         }
@@ -194,7 +202,7 @@ fun PdfScanNavHost(
                                     toolsViewModel.selectTool(ActivePdfTool.HUB)
                                 }
                                 navController.navigate(tab.route) {
-                                    popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+                                    popUpTo(Routes.HOME) { saveState = true }
                                     launchSingleTop = true
                                     restoreState = true
                                 }
@@ -272,25 +280,25 @@ fun PdfScanNavHost(
                         folders = allFolders,
                         onScanDocument = { startCameraScan(ScanMode.DOCUMENT) },
                         onImportImages = { launchPhotoPicker() },
-                        onImageToPdf = { launchPhotoPicker() },
+                        onImageToPdf = { openTool(ActivePdfTool.IMAGE_TO_PDF) },
                         onPdfToImages = { openTool(ActivePdfTool.PDF_TO_IMAGES) },
                         onMergePdf = { openTool(ActivePdfTool.MERGE) },
                         onSplitPdf = { openTool(ActivePdfTool.SPLIT) },
                         onCompressPdf = { openTool(ActivePdfTool.COMPRESS) },
                         onSignPdf = { openTool(ActivePdfTool.SIGN) },
                         onOcrScanner = { openTool(ActivePdfTool.OCR) },
-                        onIdCardScanner = { startCameraScan(ScanMode.ID_CARD) },
+                        onIdCardScanner = { openIdCardScanner() },
                         onOpenSearch = {
                             mainViewModel.selectFolder(null)
                             navController.navigate(Routes.DOCUMENTS) {
-                                popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+                                popUpTo(Routes.HOME) { saveState = true }
                                 launchSingleTop = true
                             }
                         },
                         onViewAllDocuments = {
                             mainViewModel.selectFolder(null)
                             navController.navigate(Routes.DOCUMENTS) {
-                                popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+                                popUpTo(Routes.HOME) { saveState = true }
                                 launchSingleTop = true
                             }
                         },
@@ -316,7 +324,7 @@ fun PdfScanNavHost(
                         onOpenFolderDocuments = { folderId ->
                             mainViewModel.selectFolder(folderId)
                             navController.navigate(Routes.DOCUMENTS) {
-                                popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+                                popUpTo(Routes.HOME) { saveState = true }
                                 launchSingleTop = true
                             }
                         }
@@ -326,8 +334,8 @@ fun PdfScanNavHost(
                 composable(Routes.TOOLS) {
                     PdfToolsScreen(
                         viewModel = toolsViewModel,
-                        onImageToPdf = { launchPhotoPicker() },
-                        onIdCardScanner = { startCameraScan(ScanMode.ID_CARD) },
+                        onImageToPdf = { openTool(ActivePdfTool.IMAGE_TO_PDF) },
+                        onIdCardScanner = { openIdCardScanner() },
                         onCameraOcr = { startCameraScan(ScanMode.OCR) },
                         onOpenDocument = { docId -> navController.navigate(Routes.pdfPreview(docId)) }
                     )
@@ -381,13 +389,34 @@ fun PdfScanNavHost(
                     CameraScannerScreen(
                         viewModel = scannerViewModel,
                         onClose = { navController.popBackStack() },
-                        onProceedToCrop = { navController.navigate(Routes.CROP_EDIT) },
-                        onProceedToEnhance = { navController.navigate(Routes.ENHANCE) },
+                        onProceedToCrop = {
+                            navController.navigate(Routes.CROP_EDIT) {
+                                launchSingleTop = true
+                            }
+                        },
+                        onProceedToEnhance = {
+                            navController.navigate(Routes.ENHANCE) {
+                                launchSingleTop = true
+                            }
+                        },
                         onOcrImageCaptured = { path ->
                             toolsViewModel.selectTool(ActivePdfTool.OCR)
                             toolsViewModel.runOcrOnLocalFile(path)
                             navController.navigate(Routes.TOOLS) {
                                 popUpTo(Routes.CAMERA_SCANNER) { inclusive = true }
+                                launchSingleTop = true
+                            }
+                        }
+                    )
+                }
+
+                composable(Routes.ID_CARD_SCANNER) {
+                    IdCardScannerScreen(
+                        viewModel = idCardViewModel,
+                        onBack = { navController.popBackStack() },
+                        onOpenSavedPdf = { docId ->
+                            navController.navigate(Routes.pdfPreview(docId)) {
+                                popUpTo(Routes.HOME) { inclusive = false }
                             }
                         }
                     )
@@ -399,12 +428,20 @@ fun PdfScanNavHost(
                         onBack = { navController.popBackStack() },
                         onAddMorePages = {
                             scannerViewModel.clearRescanMode()
-                            navController.navigate(Routes.CAMERA_SCANNER)
+                            navController.navigate(Routes.CAMERA_SCANNER) {
+                                launchSingleTop = true
+                            }
                         },
                         onRescanActivePage = {
-                            navController.navigate(Routes.CAMERA_SCANNER)
+                            navController.navigate(Routes.CAMERA_SCANNER) {
+                                launchSingleTop = true
+                            }
                         },
-                        onProceedToEnhance = { navController.navigate(Routes.ENHANCE) }
+                        onProceedToEnhance = {
+                            navController.navigate(Routes.ENHANCE) {
+                                launchSingleTop = true
+                            }
+                        }
                     )
                 }
 
@@ -414,13 +451,19 @@ fun PdfScanNavHost(
                         onBack = { navController.popBackStack() },
                         onAddPage = {
                             scannerViewModel.clearRescanMode()
-                            navController.navigate(Routes.CAMERA_SCANNER)
+                            navController.navigate(Routes.CAMERA_SCANNER) {
+                                launchSingleTop = true
+                            }
                         },
                         onRescanPage = {
-                            navController.navigate(Routes.CAMERA_SCANNER)
+                            navController.navigate(Routes.CAMERA_SCANNER) {
+                                launchSingleTop = true
+                            }
                         },
                         onCropPage = {
-                            navController.navigate(Routes.CROP_EDIT)
+                            navController.navigate(Routes.CROP_EDIT) {
+                                launchSingleTop = true
+                            }
                         },
                         onSavedDocument = { docId ->
                             mainViewModel.postMessage("PDF saved to My Documents")
@@ -448,8 +491,8 @@ fun PdfScanNavHost(
                                 navController.navigate(Routes.ENHANCE)
                             }
                         },
-                        onSignDocument = { id ->
-                            openTool(ActivePdfTool.SIGN, id)
+                        onOpenToolForDocument = { tool, id ->
+                            openTool(tool, id)
                         }
                     )
                 }

@@ -28,14 +28,22 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Draw
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.SaveAlt
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.UploadFile
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -43,6 +51,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -65,8 +74,13 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.data.local.ScannedDocumentEntity
 import com.example.engine.FileShareHelper
+import com.example.engine.OcrLanguageOption
 import com.example.ui.components.MetadataPill
+import com.example.ui.components.PrivacyConsentDialog
+import com.example.ui.components.PrivacyDeviceOnlyBadge
 import com.example.ui.components.SignaturePadDialog
+import com.example.ui.theme.AccentAmber
+import com.example.ui.theme.AccentEmerald
 import com.example.ui.theme.AccentViolet
 import com.example.ui.theme.CobaltBlue
 import com.example.ui.theme.CobaltBlueSoft
@@ -357,30 +371,72 @@ fun OcrScannerToolPanel(
     documents: List<ScannedDocumentEntity>,
     viewModel: PdfToolsViewModel,
     onCaptureWithCamera: () -> Unit,
-    onPickImageForOcr: () -> Unit
+    onPickImageForOcr: () -> Unit,
+    onSaveOcrTxtAs: (String) -> Unit,
+    onSaveOcrPdfAs: (String) -> Unit,
+    onOpenPdfDocument: (Long) -> Unit
 ) {
     val context = LocalContext.current
+    var pendingConsentAction by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
+
+    fun requestConsentIfNeeded(actionLabel: String, alwaysConfirmExportOrShare: Boolean = true, action: () -> Unit) {
+        if (alwaysConfirmExportOrShare || state.ocrDetectedSensitiveLabels.isNotEmpty()) {
+            pendingConsentAction = actionLabel to action
+        } else {
+            action()
+        }
+    }
 
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
         modifier = Modifier
             .fillMaxSize()
             .testTag("ocr_scanner_panel")
     ) {
+        item {
+            PrivacyDeviceOnlyBadge(
+                text = "100% On-Device ML Kit OCR · Zero Cloud / AI Upload",
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        // Language Selection Card (English + Indian Devanagari Languages)
         item {
             Card(
                 shape = RoundedCornerShape(18.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
             ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("On-Device ML Kit OCR", style = MaterialTheme.typography.titleMedium)
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Filled.Translate, contentDescription = null, tint = CobaltBlue, modifier = Modifier.size(20.dp))
+                        Text("Recognition Language", style = MaterialTheme.typography.titleMedium)
+                    }
                     Text(
-                        text = "Scan printed documents, receipts, or photos into editable text completely offline.",
+                        text = "Supports English and Indian Devanagari scripts (Hindi, Marathi, Sanskrit, Nepali) completely offline.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(OcrLanguageOption.entries) { option ->
+                            val selected = state.ocrLanguage == option
+                            FilterChip(
+                                selected = selected,
+                                onClick = { viewModel.selectOcrLanguage(option) },
+                                label = { Text(option.nativeLabel) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = CobaltBlueSoft,
+                                    selectedLabelColor = CobaltBlue
+                                ),
+                                modifier = Modifier.testTag("ocr_lang_${option.name.lowercase()}")
+                            )
+                        }
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -426,7 +482,7 @@ fun OcrScannerToolPanel(
                                 shape = RoundedCornerShape(12.dp),
                                 color = MaterialTheme.colorScheme.surface,
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                                modifier = Modifier.width(140.dp)
+                                modifier = Modifier.width(146.dp)
                             ) {
                                 Row(
                                     modifier = Modifier.padding(8.dp),
@@ -462,18 +518,62 @@ fun OcrScannerToolPanel(
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(170.dp)
+                        .height(164.dp)
                 ) {
-                    AsyncImage(
-                        model = File(state.ocrSourceImagePath),
-                        contentDescription = "OCR scanned image",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize().background(Color.White)
-                    )
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        AsyncImage(
+                            model = File(state.ocrSourceImagePath),
+                            contentDescription = "OCR scanned image",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize().background(Color.White)
+                        )
+                        Surface(
+                            onClick = { viewModel.runOcrOnLocalFile(state.ocrSourceImagePath) },
+                            shape = RoundedCornerShape(10.dp),
+                            color = CobaltBlue,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(Icons.Filled.Refresh, contentDescription = "Re-scan image", tint = Color.White, modifier = Modifier.size(16.dp))
+                                Text("Re-scan", style = MaterialTheme.typography.labelSmall, color = Color.White)
+                            }
+                        }
+                    }
                 }
             }
         }
 
+        if (state.ocrDetectedSensitiveLabels.isNotEmpty()) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = AccentAmber.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, AccentAmber.copy(alpha = 0.4f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(Icons.Filled.WarningAmber, contentDescription = null, tint = AccentAmber)
+                        Text(
+                            text = "Identity data detected (${state.ocrDetectedSensitiveLabels.joinToString(", ")}). Processed strictly on-device — never sent to AI or cloud. Confirmation will be asked before export or sharing.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            }
+        }
+
+        // Editable Text Editor & Export Card
         item {
             Card(
                 shape = RoundedCornerShape(18.dp),
@@ -486,54 +586,194 @@ fun OcrScannerToolPanel(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Recognized Text", style = MaterialTheme.typography.titleMedium)
-                        MetadataPill(text = "${state.ocrWordCount} words")
+                        Text("Editable Text", style = MaterialTheme.typography.titleMedium)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            MetadataPill(text = "${state.ocrWordCount} words")
+                            MetadataPill(text = "${state.ocrExtractedText.length} chars")
+                        }
                     }
+
+                    OutlinedTextField(
+                        value = state.ocrDocumentTitle,
+                        onValueChange = { viewModel.updateOcrDocumentTitle(it) },
+                        label = { Text("Export File Name") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("ocr_title_textfield")
+                    )
 
                     OutlinedTextField(
                         value = state.ocrExtractedText,
                         onValueChange = { viewModel.updateOcrEditedText(it) },
-                        placeholder = { Text("Recognized text will appear here. You can edit, copy, or share it.") },
+                        placeholder = { Text("Extracted text appears here. You can edit, copy, or export to TXT & PDF.") },
                         minLines = 7,
-                        maxLines = 14,
+                        maxLines = 15,
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("ocr_result_textfield")
                     )
 
+                    if (state.ocrExtractedText != state.ocrRawExtractedText && state.ocrRawExtractedText.isNotBlank()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            TextButton(onClick = { viewModel.resetOcrTextToOriginal() }) {
+                                Text("Reset to Original OCR")
+                            }
+                        }
+                    }
+
+                    // Primary Actions Row: Copy & Share
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         OutlinedButton(
                             onClick = {
-                                FileShareHelper.copyToClipboard(context, "OCR Text", state.ocrExtractedText)
+                                if (state.ocrDetectedSensitiveLabels.isNotEmpty()) {
+                                    requestConsentIfNeeded("Copy Sensitive Text") {
+                                        FileShareHelper.copyToClipboard(context, "OCR Text", state.ocrExtractedText)
+                                    }
+                                } else {
+                                    FileShareHelper.copyToClipboard(context, "OCR Text", state.ocrExtractedText)
+                                }
                             },
                             enabled = state.ocrExtractedText.isNotBlank(),
                             shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("ocr_copy_button")
                         ) {
                             Icon(Icons.Filled.ContentCopy, null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("Copy")
                         }
-                        Button(
+                        OutlinedButton(
                             onClick = {
-                                FileShareHelper.shareText(context, state.ocrExtractedText)
+                                requestConsentIfNeeded("Share Extracted Text") {
+                                    FileShareHelper.shareText(context, state.ocrExtractedText, state.ocrDocumentTitle)
+                                }
                             },
                             enabled = state.ocrExtractedText.isNotBlank(),
                             shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = CobaltBlue),
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("ocr_share_button")
                         ) {
                             Icon(Icons.Filled.Share, null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Share Text")
+                            Text("Share")
+                        }
+                    }
+
+                    // Export Row: Export to TXT & Export to PDF
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                requestConsentIfNeeded("Export Text to TXT") {
+                                    val cleanName = state.ocrDocumentTitle.trim().ifBlank { "OCR_Text" }
+                                    viewModel.exportOcrToTxtFile()
+                                    onSaveOcrTxtAs("$cleanName.txt")
+                                }
+                            },
+                            enabled = state.ocrExtractedText.isNotBlank() && !state.isProcessing,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentEmerald),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("ocr_export_txt_button")
+                        ) {
+                            Icon(Icons.Filled.Description, null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Export TXT")
+                        }
+                        Button(
+                            onClick = {
+                                requestConsentIfNeeded("Export Text to PDF") {
+                                    viewModel.exportOcrToPdf()
+                                }
+                            },
+                            enabled = state.ocrExtractedText.isNotBlank() && !state.isProcessing,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = CobaltBlue),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("ocr_export_pdf_button")
+                        ) {
+                            Icon(Icons.Filled.PictureAsPdf, null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Export PDF")
+                        }
+                    }
+
+                    // Ready Banner after PDF Export
+                    val exportedPdf = state.ocrLastExportedPdfFile
+                    if (exportedPdf != null && exportedPdf.exists()) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = AccentEmerald.copy(alpha = 0.08f),
+                            border = BorderStroke(1.dp, AccentEmerald.copy(alpha = 0.30f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = "OCR PDF Ready (${FileShareHelper.formatFileSize(exportedPdf.length())})",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = AccentEmerald
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    state.ocrLastExportedPdfDocId?.let { id ->
+                                        Button(
+                                            onClick = { onOpenPdfDocument(id) },
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text("Open PDF")
+                                        }
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            requestConsentIfNeeded("Save OCR PDF to Folder") {
+                                                onSaveOcrPdfAs(exportedPdf.name)
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(Icons.Filled.SaveAlt, null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Save As")
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
         }
     }
+
+    pendingConsentAction?.let { (label, action) ->
+        PrivacyConsentDialog(
+            actionLabel = label,
+            detectedItems = state.ocrDetectedSensitiveLabels,
+            onDismiss = { pendingConsentAction = null },
+            onConfirm = {
+                pendingConsentAction = null
+                action()
+            }
+        )
+    }
 }
+

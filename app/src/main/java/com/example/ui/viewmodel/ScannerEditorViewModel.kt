@@ -13,10 +13,11 @@ import com.example.data.model.PdfQuality
 import com.example.data.model.ScanFilter
 import com.example.data.model.ScanMode
 import com.example.data.repository.DocumentRepository
+import com.example.engine.CropGeometry
 import com.example.engine.DocumentScannerEngine
 import com.example.engine.FileShareHelper
-import com.example.engine.MlKitScanOutcome
 import com.example.engine.ScannerPreflightStatus
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -28,7 +29,7 @@ import java.util.UUID
 
 data class ScannerEditorUiState(
     val scanMode: ScanMode = ScanMode.DOCUMENT,
-    val autoCaptureEnabled: Boolean = true,
+    val autoCaptureEnabled: Boolean = false,
     val pages: List<DraftScanPage> = emptyList(),
     val activePageIndex: Int = 0,
     val rescanPageIndex: Int? = null,
@@ -42,7 +43,6 @@ data class ScannerEditorUiState(
     val processingLabel: String = "",
     val infoMessage: String? = null,
     val errorMessage: String? = null,
-    val playServicesNotice: String? = null,
     val lowStorageStatus: ScannerPreflightStatus.LowStorage? = null
 ) {
     val activePage: DraftScanPage?
@@ -61,9 +61,23 @@ class ScannerEditorViewModel(
     private val _uiState = MutableStateFlow(ScannerEditorUiState())
     val uiState: StateFlow<ScannerEditorUiState> = _uiState.asStateFlow()
 
+    @Volatile
+    private var hasExplicitAutoCaptureToggle = false
+    private var autoCapturePersistJob: Job? = null
+
+    init {
+        viewModelScope.launch {
+            val saved = preferencesManager.settingsFlow.first()
+            if (!hasExplicitAutoCaptureToggle) {
+                _uiState.update { it.copy(autoCaptureEnabled = saved.autoCaptureEnabled) }
+            }
+        }
+    }
+
     fun startFreshSession(mode: ScanMode = ScanMode.DOCUMENT, folderId: Long? = null) {
         viewModelScope.launch {
             val settings = preferencesManager.settingsFlow.first()
+            hasExplicitAutoCaptureToggle = false
             val prefix = when (mode) {
                 ScanMode.ID_CARD -> "ID_Card"
                 ScanMode.OCR -> "OCR_Scan"
@@ -72,7 +86,7 @@ class ScannerEditorViewModel(
             val storageCheck = scannerEngine.checkStorage()
             _uiState.value = ScannerEditorUiState(
                 scanMode = mode,
-                autoCaptureEnabled = settings.autoEdgeDetection,
+                autoCaptureEnabled = settings.autoCaptureEnabled,
                 documentTitle = FileShareHelper.generateDefaultDocTitle(prefix),
                 targetFolderId = folderId,
                 pageSize = settings.defaultPageSize,
@@ -86,8 +100,18 @@ class ScannerEditorViewModel(
         _uiState.update { it.copy(scanMode = mode, idCardFrontPath = null) }
     }
 
+    fun setAutoCaptureEnabled(enabled: Boolean) {
+        hasExplicitAutoCaptureToggle = true
+        _uiState.update { it.copy(autoCaptureEnabled = enabled) }
+        val previousJob = autoCapturePersistJob
+        autoCapturePersistJob = viewModelScope.launch {
+            previousJob?.join()
+            preferencesManager.setAutoCaptureEnabled(enabled)
+        }
+    }
+
     fun toggleAutoCapture() {
-        _uiState.update { it.copy(autoCaptureEnabled = !it.autoCaptureEnabled) }
+        setAutoCaptureEnabled(!_uiState.value.autoCaptureEnabled)
     }
 
     /**
@@ -134,60 +158,8 @@ class ScannerEditorViewModel(
         }
     }
 
-    fun reportMlKitPreflightFailure(status: ScannerPreflightStatus) {
-        when (status) {
-            is ScannerPreflightStatus.LowStorage -> {
-                _uiState.update { it.copy(lowStorageStatus = status) }
-            }
-            is ScannerPreflightStatus.PlayServicesUnavailable -> {
-                _uiState.update {
-                    it.copy(
-                        playServicesNotice = "${status.errorMessage} Using built-in CameraX auto-capture scanner."
-                    )
-                }
-            }
-            ScannerPreflightStatus.Ready -> {}
-        }
-    }
-
     fun reportScannerError(message: String) {
         _uiState.update { it.copy(errorMessage = message) }
-    }
-
-    /**
-     * Handles the typed [MlKitScanOutcome] returned by Google ML Kit Document Scanner:
-     * supports multi-page ingestion, single-page in-place rescan, cancellation, and error reporting.
-     */
-    fun handleMlKitOutcome(
-        outcome: MlKitScanOutcome,
-        onPagesReady: () -> Unit
-    ) {
-        when (outcome) {
-            is MlKitScanOutcome.Cancelled -> {
-                val wasRescanning = _uiState.value.isRescanningPage
-                _uiState.update {
-                    it.copy(
-                        rescanPageIndex = null,
-                        infoMessage = if (wasRescanning) {
-                            "Rescan cancelled — original page kept"
-                        } else {
-                            "Scanning cancelled — existing pages preserved"
-                        }
-                    )
-                }
-            }
-            is MlKitScanOutcome.Error -> {
-                _uiState.update {
-                    it.copy(
-                        rescanPageIndex = null,
-                        errorMessage = outcome.message
-                    )
-                }
-            }
-            is MlKitScanOutcome.Success -> {
-                ingestMlKitScannedPages(outcome.pageUris, onPagesReady)
-            }
-        }
     }
 
     fun loadExistingDocumentForEditing(documentId: Long, onLoaded: () -> Unit) {
@@ -395,62 +367,6 @@ class ScannerEditorViewModel(
         }
     }
 
-    /**
-     * Ingests high-resolution pages returned by Google ML Kit Document Scanner into our editing pipeline.
-     * If rescanning an individual page, replaces that exact page in-place!
-     */
-    fun ingestMlKitScannedPages(pageUris: List<Uri>, onReady: () -> Unit) {
-        if (pageUris.isEmpty()) return
-        if (!ensureStorageAvailable()) return
-        viewModelScope.launch {
-            _uiState.update { it.copy(isProcessing = true, processingLabel = "Processing ${pageUris.size} scanned page(s)…") }
-            val settings = preferencesManager.settingsFlow.first()
-            val draftPages = mutableListOf<DraftScanPage>()
-            pageUris.forEachIndexed { idx, uri ->
-                val dest = File(repository.scanCacheDir, "mlkit_${System.currentTimeMillis()}_$idx.jpg")
-                if (repository.imageProcessor.copyUriToLocalFile(uri, dest, PdfQuality.HIGH.maxDimensionPx)) {
-                    draftPages.add(
-                        DraftScanPage(
-                            id = UUID.randomUUID().toString(),
-                            rawImagePath = dest.absolutePath,
-                            croppedImagePath = dest.absolutePath,
-                            enhancedImagePath = dest.absolutePath,
-                            cropQuad = CropQuad.FULL,
-                            filter = ScanFilter.ORIGINAL
-                        )
-                    )
-                }
-            }
-            if (draftPages.isNotEmpty()) {
-                _uiState.update { prev ->
-                    val rescanIdx = prev.rescanPageIndex
-                    if (rescanIdx != null && rescanIdx in prev.pages.indices) {
-                        val updated = prev.pages.toMutableList()
-                        updated[rescanIdx] = draftPages.first()
-                        prev.copy(
-                            pages = updated,
-                            activePageIndex = rescanIdx,
-                            rescanPageIndex = null,
-                            isProcessing = false,
-                            infoMessage = "Page ${rescanIdx + 1} rescanned with ML Kit"
-                        )
-                    } else {
-                        prev.copy(
-                            pages = prev.pages + draftPages,
-                            activePageIndex = prev.pages.size,
-                            pageSize = settings.defaultPageSize,
-                            pdfQuality = settings.defaultPdfQuality,
-                            isProcessing = false
-                        )
-                    }
-                }
-                onReady()
-            } else {
-                _uiState.update { it.copy(isProcessing = false, errorMessage = "No pages could be read from ML Kit scanner") }
-            }
-        }
-    }
-
     fun selectPage(index: Int) {
         _uiState.update {
             if (index in it.pages.indices) it.copy(activePageIndex = index) else it
@@ -490,11 +406,13 @@ class ScannerEditorViewModel(
     }
 
     fun updateActiveCropQuad(quad: CropQuad) {
+        val safeQuad = CropGeometry.clampToUnitBounds(quad)
+        if (!CropGeometry.isValidConvexQuad(safeQuad)) return
         _uiState.update { state ->
             val idx = state.activePageIndex
             if (idx !in state.pages.indices) return@update state
             val updated = state.pages.toMutableList()
-            updated[idx] = updated[idx].copy(cropQuad = quad)
+            updated[idx] = updated[idx].copy(cropQuad = safeQuad)
             state.copy(pages = updated)
         }
     }
@@ -503,7 +421,10 @@ class ScannerEditorViewModel(
         val page = _uiState.value.activePage ?: return
         viewModelScope.launch {
             _uiState.update { it.copy(isProcessing = true, processingLabel = "Detecting document edges…") }
-            val quad = repository.imageProcessor.detectDocumentQuad(page.rawImagePath)
+            val quad = repository.imageProcessor.detectDocumentQuad(
+                filePath = page.rawImagePath,
+                rotationDegrees = page.rotationDegrees
+            )
             updateActiveCropQuad(quad)
             _uiState.update { it.copy(isProcessing = false) }
         }
@@ -520,14 +441,18 @@ class ScannerEditorViewModel(
             val updated = state.pages.toMutableList()
             val cur = updated[idx]
             val delta = if (clockwise) 90 else 270
-            updated[idx] = cur.copy(rotationDegrees = (cur.rotationDegrees + delta) % 360)
+            val rotatedQuad = CropGeometry.rotateQuad90(cur.cropQuad, clockwise)
+            updated[idx] = cur.copy(
+                rotationDegrees = (cur.rotationDegrees + delta) % 360,
+                cropQuad = rotatedQuad
+            )
             state.copy(pages = updated)
         }
     }
 
     /**
-     * Commits 4-point perspective correction + rotation across all pages and prepares
-     * high-resolution enhanced previews before entering the Enhance / Review screen.
+     * Commits 4-point perspective correction + rotation across all pages at full original resolution
+     * (up to 4096px) and prepares enhanced previews before entering the Enhance / Review screen.
      */
     fun applyCropForAllPagesAndContinue(onDone: () -> Unit) {
         if (!ensureStorageAvailable()) return
@@ -536,7 +461,9 @@ class ScannerEditorViewModel(
             if (pagesSnapshot.isEmpty()) return@launch
             _uiState.update { it.copy(isProcessing = true, processingLabel = "Applying perspective correction…") }
 
-            val maxDim = _uiState.value.pdfQuality.maxDimensionPx
+            val cropMaxDim = maxOf(_uiState.value.pdfQuality.maxDimensionPx, 4096)
+            val filterMaxDim = _uiState.value.pdfQuality.maxDimensionPx
+            var anyFailed = false
             val updatedPages = pagesSnapshot.mapIndexed { idx, page ->
                 val croppedOut = File(repository.scanCacheDir, "cropped_${page.id}_${System.currentTimeMillis()}_$idx.jpg")
                 val cropOk = repository.imageProcessor.applyPerspectiveCropAndRotate(
@@ -544,8 +471,9 @@ class ScannerEditorViewModel(
                     outputPath = croppedOut.absolutePath,
                     quad = page.cropQuad,
                     rotationDegrees = page.rotationDegrees,
-                    maxDimension = maxDim
+                    maxDimension = cropMaxDim
                 )
+                if (!cropOk) anyFailed = true
                 val croppedPath = if (cropOk) croppedOut.absolutePath else page.rawImagePath
 
                 val enhancedOut = File(repository.scanCacheDir, "enh_${page.id}_${System.currentTimeMillis()}_$idx.jpg")
@@ -555,7 +483,7 @@ class ScannerEditorViewModel(
                     filter = page.filter,
                     brightness = page.brightness,
                     contrast = page.contrast,
-                    maxDimension = maxDim
+                    maxDimension = filterMaxDim
                 )
                 page.copy(
                     croppedImagePath = croppedPath,
@@ -563,8 +491,18 @@ class ScannerEditorViewModel(
                 )
             }
 
-            _uiState.update { it.copy(pages = updatedPages, isProcessing = false) }
-            onDone()
+            if (anyFailed) {
+                _uiState.update {
+                    it.copy(
+                        pages = updatedPages,
+                        isProcessing = false,
+                        errorMessage = "Could not crop one or more pages — check image file"
+                    )
+                }
+            } else {
+                _uiState.update { it.copy(pages = updatedPages, isProcessing = false) }
+                onDone()
+            }
         }
     }
 
@@ -686,7 +624,8 @@ class ScannerEditorViewModel(
                     list[idx] = list[idx].copy(
                         croppedImagePath = newSrc,
                         enhancedImagePath = if (okEnh) enhFile.absolutePath else newSrc,
-                        rotationDegrees = (list[idx].rotationDegrees + 90) % 360
+                        rotationDegrees = (list[idx].rotationDegrees + 90) % 360,
+                        cropQuad = CropGeometry.rotateQuad90(list[idx].cropQuad, clockwise = true)
                     )
                 }
                 cur.copy(pages = list, isProcessing = false)
@@ -762,8 +701,7 @@ class ScannerEditorViewModel(
         _uiState.update {
             it.copy(
                 infoMessage = null,
-                errorMessage = null,
-                playServicesNotice = null
+                errorMessage = null
             )
         }
     }

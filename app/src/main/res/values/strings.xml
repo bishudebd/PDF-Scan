@@ -56,7 +56,6 @@
     <string name="camera_permission_title">Camera Access Needed</string>
     <string name="camera_permission_desc">PDF Scan uses your camera to capture sharp multi-page documents and ID cards locally on your device.</string>
     <string name="camera_grant_permission">Allow Camera</string>
-    <string name="camera_mlkit_smart">Smart Auto-Scan</string>
     <string name="crop_title">Crop &amp; Adjust</string>
     <string name="crop_auto_detect">Auto Detect</string>
     <string name="crop_reset">Full Page</string>

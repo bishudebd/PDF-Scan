@@ -65,6 +65,10 @@ class SettingsViewModel(
         viewModelScope.launch { preferencesManager.setAutoEdgeDetection(enabled) }
     }
 
+    fun setAutoCaptureEnabled(enabled: Boolean) {
+        viewModelScope.launch { preferencesManager.setAutoCaptureEnabled(enabled) }
+    }
+
     fun setDarkTheme(enabled: Boolean) {
         viewModelScope.launch { preferencesManager.setDarkThemeEnabled(enabled) }
     }

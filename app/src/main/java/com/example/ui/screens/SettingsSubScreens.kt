@@ -177,6 +177,28 @@ fun AppSettingsScreen(
 
                                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("Auto Capture in Camera", style = MaterialTheme.typography.bodyLarge)
+                                        Text(
+                                            text = "Automatically capture when all 4 document corners are steady and sharp.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Switch(
+                                        checked = settings.autoCaptureEnabled,
+                                        onCheckedChange = { viewModel.setAutoCaptureEnabled(it) },
+                                        modifier = Modifier.testTag("setting_auto_capture_switch")
+                                    )
+                                }
+
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Text("Default Scan Filter", style = MaterialTheme.typography.titleSmall)
                                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -1,13 +1,11 @@
 package com.example.ui.screens
 
 import android.Manifest
-import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
@@ -39,7 +37,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FlashAuto
@@ -72,6 +69,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -80,7 +78,9 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -91,13 +91,15 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.data.model.CropQuad
 import com.example.data.model.ScanMode
 import com.example.engine.AutoCaptureDetectionState
-import com.example.engine.DocumentScannerEngine
 import com.example.engine.DocumentStabilityAnalyzer
 import com.example.ui.components.ProcessingOverlay
 import com.example.ui.theme.AccentAmber
@@ -127,7 +129,21 @@ fun CameraScannerScreen(
                 PackageManager.PERMISSION_GRANTED
         )
     }
-    var permissionRequestedOnce by remember { mutableStateOf(false) }
+    var permissionRequestedOnce by rememberSaveable { mutableStateOf(false) }
+
+    // Refresh camera permission state when returning from Android App Settings
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasCameraPermission = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.CAMERA
+                ) == PackageManager.PERMISSION_GRANTED
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -154,58 +170,34 @@ fun CameraScannerScreen(
         }
     }
 
-    // Google ML Kit Document Scanner ActivityResult launcher with cancellation & error handling
-    val mlKitLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartIntentSenderForResult()
-    ) { result ->
-        val outcome = viewModel.scannerEngine.parseMlKitActivityResult(result.resultCode, result.data)
-        viewModel.handleMlKitOutcome(outcome) {
-            onProceedToEnhance()
-        }
-    }
-
-    fun launchMlKitSmartScanner() {
-        val activity = context as? Activity ?: return
-        val limit = if (state.isRescanningPage) 1 else DocumentScannerEngine.DEFAULT_MAX_PAGES
-        viewModel.scannerEngine.prepareMlKitScanIntent(
-            activity = activity,
-            pageLimit = limit,
-            allowGalleryImport = true,
-            onIntentReady = { intentSender ->
-                try {
-                    mlKitLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
-                } catch (e: Exception) {
-                    viewModel.reportScannerError("Could not start ML Kit scanner: ${e.localizedMessage ?: "Unknown error"}")
-                }
-            },
-            onPreflightFailed = { preflight ->
-                viewModel.reportMlKitPreflightFailure(preflight)
-            },
-            onError = { err ->
-                viewModel.reportScannerError("$err — you can continue with the built-in CameraX scanner.")
-            }
-        )
-    }
-
     LaunchedEffect(Unit) {
         if (!hasCameraPermission) {
             permissionLauncher.launch(Manifest.permission.CAMERA)
         }
     }
 
-    // Show structured info, error, and Play Services fallback notices
-    LaunchedEffect(state.infoMessage, state.errorMessage, state.playServicesNotice) {
-        val msg = state.errorMessage ?: state.playServicesNotice ?: state.infoMessage
+    // Show structured info and error notices
+    LaunchedEffect(state.infoMessage, state.errorMessage) {
+        val msg = state.errorMessage ?: state.infoMessage
         if (msg != null) {
             snackbarHostState.showSnackbar(msg)
             viewModel.clearNotices()
         }
     }
 
-    var flashMode by remember { mutableIntStateOf(ImageCapture.FLASH_MODE_AUTO) }
-    var showGrid by remember { mutableStateOf(true) }
+    var flashMode by rememberSaveable { mutableIntStateOf(ImageCapture.FLASH_MODE_OFF) }
+    var showGrid by rememberSaveable { mutableStateOf(true) }
     var isCapturing by remember { mutableStateOf(false) }
     var autoCaptureState by remember { mutableStateOf(AutoCaptureDetectionState()) }
+
+    // Immediately clear any live polygon / countdown the instant Auto Capture is switched OFF
+    LaunchedEffect(state.autoCaptureEnabled, state.scanMode) {
+        if (!state.autoCaptureEnabled || state.scanMode == ScanMode.OCR) {
+            autoCaptureState = AutoCaptureDetectionState(
+                guidanceText = "Auto Capture OFF · Tap shutter to scan"
+            )
+        }
+    }
 
     val imageCapture = remember {
         ImageCapture.Builder()
@@ -249,7 +241,8 @@ fun CameraScannerScreen(
         }
     }
 
-    val latestAutoCaptureEnabled by rememberUpdatedState(state.autoCaptureEnabled && state.scanMode != ScanMode.OCR)
+    val isAutoCaptureActive = state.autoCaptureEnabled && state.scanMode != ScanMode.OCR
+    val latestAutoCaptureEnabled by rememberUpdatedState(isAutoCaptureActive)
     val latestIsCapturing by rememberUpdatedState(isCapturing)
     val latestCaptureAction by rememberUpdatedState(capturePhotoNow)
 
@@ -266,9 +259,8 @@ fun CameraScannerScreen(
                     scaleType = PreviewView.ScaleType.FILL_CENTER
                 }
             }
-            val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
-
             DisposableEffect(lifecycleOwner) {
+                val analysisExecutor = Executors.newSingleThreadExecutor()
                 val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
                 val mainExecutor = ContextCompat.getMainExecutor(context)
                 val analyzer = DocumentStabilityAnalyzer(
@@ -307,10 +299,13 @@ fun CameraScannerScreen(
                 cameraProviderFuture.addListener(listener, mainExecutor)
                 onDispose {
                     try {
-                        cameraProviderFuture.get().unbindAll()
+                        if (cameraProviderFuture.isDone) {
+                            cameraProviderFuture.get().unbindAll()
+                        }
                     } catch (_: Exception) {
                     }
-                    analysisExecutor.shutdown()
+                    analyzer.resetAllState()
+                    analysisExecutor.shutdownNow()
                 }
             }
 
@@ -319,15 +314,39 @@ fun CameraScannerScreen(
                 modifier = Modifier.fillMaxSize()
             )
 
-            // Crisp Document / ID Card Viewfinder Guide Overlay reacting live to auto-detection
+            // Viewfinder Guide + Live Detected 4-Corner Polygon Overlay (only when Auto Capture is ON)
             ScannerViewfinderOverlay(
                 scanMode = state.scanMode,
                 showGrid = showGrid,
-                documentLocked = state.autoCaptureEnabled && autoCaptureState.documentDetected,
+                autoCaptureActive = isAutoCaptureActive,
+                detectionState = autoCaptureState,
                 idCardBackStep = state.scanMode == ScanMode.ID_CARD && state.idCardFrontPath != null
             )
+
+            // Short visual countdown indicator when Auto Capture locks onto a steady, sharp document
+            val countdown = autoCaptureState.countdownSeconds
+            if (isAutoCaptureActive && autoCaptureState.isSteady && countdown != null && !state.isRescanningPage) {
+                Surface(
+                    shape = CircleShape,
+                    color = AccentEmerald.copy(alpha = 0.9f),
+                    border = BorderStroke(3.dp, Color.White),
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(72.dp)
+                        .testTag("auto_capture_countdown_badge")
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = "$countdown",
+                            style = MaterialTheme.typography.headlineLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White
+                        )
+                    }
+                }
+            }
         } else {
-            // Permission Denied / Prompt UI with App Settings, ML Kit Smart Auto-Scan & Gallery alternatives
+            // Permission Denied / Prompt UI with App Settings & Gallery alternatives
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -397,19 +416,6 @@ fun CameraScannerScreen(
                     }
                 }
                 Spacer(modifier = Modifier.height(10.dp))
-                OutlinedButton(
-                    onClick = { launchMlKitSmartScanner() },
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, CobaltBlue),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                ) {
-                    Icon(Icons.Filled.AutoAwesome, null, tint = Color.White, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Use ML Kit Smart Scanner", color = Color.White)
-                }
-                Spacer(modifier = Modifier.height(10.dp))
                 TextButton(
                     onClick = {
                         galleryLauncher.launch(
@@ -422,7 +428,7 @@ fun CameraScannerScreen(
             }
         }
 
-        // Top Controls Bar
+        // Top Controls Bar: Close | Clearly Labeled Auto Capture ON/OFF Toggle | Grid | Flash ON/OFF
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -439,89 +445,93 @@ fun CameraScannerScreen(
                 },
                 modifier = Modifier
                     .clip(CircleShape)
-                    .background(Color.Black.copy(alpha = 0.52f))
+                    .background(Color.Black.copy(alpha = 0.56f))
                     .testTag("scanner_close_button")
             ) {
                 Icon(Icons.Filled.Close, contentDescription = "Close scanner", tint = Color.White)
             }
 
-            // Google ML Kit Document Scanner Pill
+            // Clearly Visible Auto Capture ON/OFF Control Pill (Default: OFF, persisted in DataStore)
             Surface(
-                onClick = { launchMlKitSmartScanner() },
-                shape = RoundedCornerShape(20.dp),
-                color = CobaltBlue.copy(alpha = 0.94f),
-                modifier = Modifier.testTag("scanner_mlkit_button")
+                onClick = { viewModel.toggleAutoCapture() },
+                shape = RoundedCornerShape(24.dp),
+                color = if (state.autoCaptureEnabled) CobaltBlue else Color.Black.copy(alpha = 0.64f),
+                border = BorderStroke(
+                    width = 1.5.dp,
+                    color = if (state.autoCaptureEnabled) Color.White.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.32f)
+                ),
+                modifier = Modifier
+                    .height(40.dp)
+                    .testTag("scanner_auto_capture_toggle")
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    modifier = Modifier.padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Icon(Icons.Filled.AutoAwesome, null, tint = Color.White, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
+                    Icon(
+                        imageVector = Icons.Filled.ShutterSpeed,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp)
+                    )
                     Text(
-                        text = if (state.isRescanningPage) "ML Kit Rescan" else "ML Kit Scanner",
+                        text = if (state.autoCaptureEnabled) "Auto Capture: ON" else "Auto Capture: OFF",
                         style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
                         color = Color.White
                     )
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                // Auto-Capture Toggle
-                IconButton(
-                    onClick = { viewModel.toggleAutoCapture() },
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(
-                            if (state.autoCaptureEnabled) CobaltBlue.copy(alpha = 0.85f)
-                            else Color.Black.copy(alpha = 0.52f)
-                        )
-                        .testTag("scanner_auto_capture_toggle")
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.ShutterSpeed,
-                        contentDescription = if (state.autoCaptureEnabled) "Auto capture ON" else "Auto capture OFF",
-                        tint = Color.White
-                    )
-                }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 IconButton(
                     onClick = { showGrid = !showGrid },
                     modifier = Modifier
                         .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.52f))
+                        .background(Color.Black.copy(alpha = 0.56f))
+                        .testTag("scanner_grid_toggle")
                 ) {
                     Icon(
                         imageVector = if (showGrid) Icons.Filled.GridOn else Icons.Filled.GridOff,
-                        contentDescription = "Toggle grid",
+                        contentDescription = if (showGrid) "Hide grid" else "Show grid",
                         tint = Color.White
                     )
                 }
                 IconButton(
                     onClick = {
                         flashMode = when (flashMode) {
-                            ImageCapture.FLASH_MODE_AUTO -> ImageCapture.FLASH_MODE_ON
-                            ImageCapture.FLASH_MODE_ON -> ImageCapture.FLASH_MODE_OFF
-                            else -> ImageCapture.FLASH_MODE_AUTO
+                            ImageCapture.FLASH_MODE_OFF -> ImageCapture.FLASH_MODE_ON
+                            ImageCapture.FLASH_MODE_ON -> ImageCapture.FLASH_MODE_AUTO
+                            else -> ImageCapture.FLASH_MODE_OFF
                         }
                     },
                     modifier = Modifier
                         .clip(CircleShape)
-                        .background(Color.Black.copy(alpha = 0.52f))
+                        .background(
+                            if (flashMode == ImageCapture.FLASH_MODE_ON) AccentAmber.copy(alpha = 0.88f)
+                            else Color.Black.copy(alpha = 0.56f)
+                        )
+                        .testTag("scanner_flash_toggle")
                 ) {
                     Icon(
                         imageVector = when (flashMode) {
                             ImageCapture.FLASH_MODE_ON -> Icons.Filled.FlashOn
-                            ImageCapture.FLASH_MODE_OFF -> Icons.Filled.FlashOff
-                            else -> Icons.Filled.FlashAuto
+                            ImageCapture.FLASH_MODE_AUTO -> Icons.Filled.FlashAuto
+                            else -> Icons.Filled.FlashOff
                         },
-                        contentDescription = "Toggle flash",
+                        contentDescription = when (flashMode) {
+                            ImageCapture.FLASH_MODE_ON -> "Flash ON"
+                            ImageCapture.FLASH_MODE_AUTO -> "Flash Auto"
+                            else -> "Flash OFF"
+                        },
                         tint = Color.White
                     )
                 }
             }
         }
 
-        // Live Guidance Banner (Rescan / ID Card / Auto-Capture Progress / OCR)
+        // Live Guidance Banner (Rescan / ID Card / Auto-Capture Status / Manual Mode)
         val bannerText = when {
             state.isRescanningPage ->
                 "Rescanning Page ${(state.rescanPageIndex ?: 0) + 1} · Capture replacement"
@@ -531,29 +541,36 @@ fun CameraScannerScreen(
                 "Step 2 of 2 · Flip card and capture BACK side"
             state.scanMode == ScanMode.OCR ->
                 "Align printed text clearly inside frame for OCR"
-            state.autoCaptureEnabled ->
-                "Auto-Capture ON · ${autoCaptureState.guidanceText}"
+            isAutoCaptureActive ->
+                autoCaptureState.guidanceText
             else ->
-                "Manual Capture · Tap shutter to capture page"
+                "Manual Capture · Position document and tap shutter"
         }
         if (hasCameraPermission) {
+            val bannerColor = when {
+                state.isRescanningPage -> AccentAmber.copy(alpha = 0.92f)
+                isAutoCaptureActive && autoCaptureState.isSteady -> AccentEmerald.copy(alpha = 0.90f)
+                isAutoCaptureActive && autoCaptureState.documentDetected &&
+                    (!autoCaptureState.isSharp || !autoCaptureState.isFullyVisible || !autoCaptureState.isWellLit) ->
+                    AccentAmber.copy(alpha = 0.90f)
+                else -> DeepNavy.copy(alpha = 0.86f)
+            }
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                color = if (state.isRescanningPage) AccentAmber.copy(alpha = 0.92f)
-                else DeepNavy.copy(alpha = 0.86f),
+                color = bannerColor,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .statusBarsPadding()
-                    .padding(top = 72.dp, start = 16.dp, end = 16.dp)
+                    .padding(top = 68.dp, start = 16.dp, end = 16.dp)
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (state.autoCaptureEnabled && autoCaptureState.holdProgress > 0.05f && !state.isRescanningPage) {
+                    if (isAutoCaptureActive && autoCaptureState.holdProgress > 0.05f && !state.isRescanningPage) {
                         CircularProgressIndicator(
                             progress = { autoCaptureState.holdProgress },
-                            color = AccentEmerald,
+                            color = Color.White,
                             strokeWidth = 2.5.dp,
                             modifier = Modifier.size(16.dp)
                         )
@@ -573,7 +590,7 @@ fun CameraScannerScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter)
-                .background(Color.Black.copy(alpha = 0.76f))
+                .background(Color.Black.copy(alpha = 0.78f))
                 .navigationBarsPadding()
                 .padding(top = 12.dp, bottom = 18.dp, start = 20.dp, end = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally
@@ -604,7 +621,7 @@ fun CameraScannerScreen(
                 Spacer(modifier = Modifier.height(16.dp))
             }
 
-            // Gallery | Shutter | Multi-Page Counter & Proceed
+            // Gallery | Manual Shutter (always active) | Multi-Page Counter & Proceed to Crop
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -627,16 +644,16 @@ fun CameraScannerScreen(
                     Text("Gallery", style = MaterialTheme.typography.labelSmall, color = Color.White)
                 }
 
-                // Shutter Capture Button with Live Auto-Capture Progress Ring
+                // Manual Shutter Capture Button (always active) with Live Auto-Capture Progress Ring
                 Box(
                     contentAlignment = Alignment.Center,
-                    modifier = Modifier.size(82.dp)
+                    modifier = Modifier.size(84.dp)
                 ) {
-                    if (state.autoCaptureEnabled && autoCaptureState.holdProgress > 0.05f) {
+                    if (isAutoCaptureActive && autoCaptureState.holdProgress > 0.05f) {
                         CircularProgressIndicator(
                             progress = { autoCaptureState.holdProgress },
                             color = AccentEmerald,
-                            strokeWidth = 4.dp,
+                            strokeWidth = 4.5.dp,
                             modifier = Modifier.fillMaxSize()
                         )
                     }
@@ -694,7 +711,18 @@ fun CameraScannerScreen(
                         )
                     }
                 } else {
-                    Spacer(modifier = Modifier.width(64.dp))
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color.White.copy(alpha = 0.12f),
+                        modifier = Modifier.testTag("scanner_page_counter_empty")
+                    ) {
+                        Text(
+                            text = "0 pages",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.78f),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                        )
+                    }
                 }
             }
         }
@@ -740,7 +768,8 @@ fun CameraScannerScreen(
 private fun ScannerViewfinderOverlay(
     scanMode: ScanMode,
     showGrid: Boolean,
-    documentLocked: Boolean,
+    autoCaptureActive: Boolean,
+    detectionState: AutoCaptureDetectionState,
     idCardBackStep: Boolean
 ) {
     Canvas(modifier = Modifier.fillMaxSize()) {
@@ -753,20 +782,55 @@ private fun ScannerViewfinderOverlay(
         val top = (h - frameH) / 2f - h * 0.04f
 
         if (showGrid) {
-            val gridColor = Color.White.copy(alpha = 0.22f)
+            val gridColor = Color.White.copy(alpha = 0.20f)
             drawLine(gridColor, Offset(left + frameW / 3f, top), Offset(left + frameW / 3f, top + frameH), 1.5f)
             drawLine(gridColor, Offset(left + 2 * frameW / 3f, top), Offset(left + 2 * frameW / 3f, top + frameH), 1.5f)
             drawLine(gridColor, Offset(left, top + frameH / 3f), Offset(left + frameW, top + frameH / 3f), 1.5f)
             drawLine(gridColor, Offset(left, top + 2 * frameH / 3f), Offset(left + frameW, top + 2 * frameH / 3f), 1.5f)
         }
 
+        val liveQuad: CropQuad? = if (autoCaptureActive) detectionState.detectedQuad else null
+        if (liveQuad != null && detectionState.documentDetected) {
+            val tl = Offset(liveQuad.topLeft.x * w, liveQuad.topLeft.y * h)
+            val tr = Offset(liveQuad.topRight.x * w, liveQuad.topRight.y * h)
+            val br = Offset(liveQuad.bottomRight.x * w, liveQuad.bottomRight.y * h)
+            val bl = Offset(liveQuad.bottomLeft.x * w, liveQuad.bottomLeft.y * h)
+
+            val quadReady = detectionState.isSteady && detectionState.isSharp &&
+                detectionState.isWellLit && detectionState.isFullyVisible
+            val quadColor = when {
+                quadReady -> AccentEmerald
+                !detectionState.isSharp || !detectionState.isFullyVisible || !detectionState.isWellLit -> AccentAmber
+                else -> CobaltBlue
+            }
+
+            val polyPath = Path().apply {
+                moveTo(tl.x, tl.y)
+                lineTo(tr.x, tr.y)
+                lineTo(br.x, br.y)
+                lineTo(bl.x, bl.y)
+                close()
+            }
+            drawPath(path = polyPath, color = quadColor.copy(alpha = 0.16f))
+            drawPath(
+                path = polyPath,
+                color = quadColor,
+                style = Stroke(width = 6f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+            )
+            listOf(tl, tr, br, bl).forEach { corner ->
+                drawCircle(color = Color.White, radius = 12f, center = corner)
+                drawCircle(color = quadColor, radius = 8f, center = corner)
+            }
+        }
+
+        val documentLocked = autoCaptureActive && detectionState.documentDetected && detectionState.isSteady
         val accent = when {
-            idCardBackStep || documentLocked -> Color(0xFF10B981)
+            idCardBackStep || documentLocked -> AccentEmerald
             else -> CobaltBlue
         }
 
         drawRoundRect(
-            color = accent.copy(alpha = if (documentLocked) 0.72f else 0.45f),
+            color = accent.copy(alpha = if (documentLocked) 0.72f else 0.42f),
             topLeft = Offset(left, top),
             size = Size(frameW, frameH),
             cornerRadius = CornerRadius(20f, 20f),

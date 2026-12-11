@@ -32,10 +32,19 @@ class LocalBackupManager(
     private val context: Context,
     private val repository: DocumentRepository
 ) {
-    suspend fun exportBackupToUri(destinationUri: Uri): Result<BackupExportResult> =
+    suspend fun exportBackupToUri(
+        destinationUri: Uri,
+        includeIdentityDocuments: Boolean = false
+    ): Result<BackupExportResult> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val documents = repository.observeAllDocuments().first()
+                val documents = repository.observeAllDocuments().first().filter { doc ->
+                    includeIdentityDocuments || !PrivacyGuard.isIdentityDocument(
+                        pdfPath = doc.pdfPath,
+                        title = doc.title,
+                        ocrText = doc.ocrText
+                    )
+                }
                 val manifestArray = JSONArray()
                 var exportedCount = 0
                 var totalBytes = 0L

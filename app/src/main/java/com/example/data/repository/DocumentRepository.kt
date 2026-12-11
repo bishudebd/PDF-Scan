@@ -16,9 +16,11 @@ import com.example.data.model.PdfQuality
 import com.example.data.model.ScanFilter
 import com.example.engine.CompressResult
 import com.example.engine.FileShareHelper
+import com.example.engine.IdCardPdfExportResult
 import com.example.engine.ImageProcessor
 import com.example.engine.OcrEngine
 import com.example.engine.PdfEngine
+import com.example.engine.PrivacyGuard
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
@@ -243,6 +245,58 @@ class DocumentRepository(
         )
         docId
     }
+
+    /**
+     * Registers a brand-new generated PDF file (including encrypted PDFs, rotated/reordered/deleted,
+     * annotated, highlighted, signed, or compressed PDFs) as a new Room document while keeping all
+     * original source files completely untouched.
+     */
+    suspend fun registerGeneratedPdfAsDocument(
+        generatedPdfFile: File,
+        title: String,
+        pageCount: Int,
+        isSigned: Boolean = false,
+        thumbnailSourceFile: File? = null,
+        folderId: Long? = null
+    ): Long? = withContext(Dispatchers.IO) {
+        if (!generatedPdfFile.exists() || generatedPdfFile.length() <= 0L) return@withContext null
+        val sessionFolder = File(documentsRootDir, "doc_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}")
+        sessionFolder.mkdirs()
+
+        val safeTitle = title.trim().ifEmpty { FileShareHelper.generateDefaultDocTitle("PDF") }
+        val fileSafeName = safeTitle.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val persistedPdf = File(sessionFolder, "$fileSafeName.pdf")
+        generatedPdfFile.copyTo(persistedPdf, overwrite = true)
+
+        val thumbFile = File(sessionFolder, "thumbnail.jpg")
+        if (thumbnailSourceFile != null && thumbnailSourceFile.exists()) {
+            imageProcessor.createThumbnail(thumbnailSourceFile.absolutePath, thumbFile.absolutePath)
+        } else {
+            val firstPageBmp = pdfEngine.renderPdfPage(persistedPdf, 0, targetWidth = 420)
+            if (firstPageBmp != null) {
+                imageProcessor.saveBitmap(firstPageBmp, thumbFile, ExportImageFormat.JPG, 82)
+                firstPageBmp.recycle()
+            }
+        }
+
+        val now = System.currentTimeMillis()
+        dao.insertDocument(
+            ScannedDocumentEntity(
+                title = safeTitle,
+                folderId = folderId,
+                pdfPath = persistedPdf.absolutePath,
+                thumbnailPath = if (thumbFile.exists()) thumbFile.absolutePath else "",
+                pageCount = pageCount.coerceAtLeast(1),
+                fileSizeBytes = persistedPdf.length(),
+                createdAt = now,
+                updatedAt = now,
+                isSigned = isSigned
+            )
+        )
+    }
+
+    suspend fun getDocumentEntity(documentId: Long): ScannedDocumentEntity? =
+        dao.getDocumentById(documentId)
 
     suspend fun importExternalPdfUri(uri: Uri, displayName: String? = null): Long? = withContext(Dispatchers.IO) {
         val tempPdf = File(scanCacheDir, "import_${System.currentTimeMillis()}.pdf")
@@ -551,13 +605,56 @@ class DocumentRepository(
         dao.updateOcrText(documentId, ocrText)
     }
 
+    /**
+     * Registers a securely stored ID Card PDF inside `filesDir/secure_id_docs/` into Room
+     * without copying it into public folders or triggering any external upload.
+     */
+    suspend fun registerSecureIdCardDocument(
+        result: IdCardPdfExportResult,
+        title: String,
+        folderId: Long? = null
+    ): Long? = withContext(Dispatchers.IO) {
+        if (!result.pdfFile.exists() || result.pdfFile.length() <= 0L) return@withContext null
+        val safeTitle = title.trim().ifEmpty { FileShareHelper.generateDefaultDocTitle("ID_Card") }
+        val now = System.currentTimeMillis()
+        val docId = dao.insertDocument(
+            ScannedDocumentEntity(
+                title = safeTitle,
+                pdfPath = result.pdfFile.absolutePath,
+                thumbnailPath = result.thumbnailFile.absolutePath,
+                pageCount = 1,
+                fileSizeBytes = result.pdfFile.length(),
+                folderId = folderId,
+                createdAt = now,
+                updatedAt = now
+            )
+        )
+        dao.insertPages(
+            listOf(
+                DocumentPageEntity(
+                    documentId = docId,
+                    pageIndex = 0,
+                    imagePath = result.combinedPreviewFile.absolutePath,
+                    originalImagePath = result.combinedPreviewFile.absolutePath,
+                    filterName = ScanFilter.ORIGINAL.name
+                )
+            )
+        )
+        docId
+    }
+
     suspend fun deleteDocument(documentId: Long) = withContext(Dispatchers.IO) {
         val doc = dao.getDocumentById(documentId)
         dao.deleteDocumentById(documentId)
         if (doc != null) {
             val pdfFile = File(doc.pdfPath)
             val parent = pdfFile.parentFile
-            if (parent != null && parent.parentFile?.absolutePath == documentsRootDir.absolutePath) {
+            val secureIdDir = PrivacyGuard.secureIdDocsDir(context)
+            if (parent != null && (
+                    parent.parentFile?.absolutePath == documentsRootDir.absolutePath ||
+                        parent.parentFile?.absolutePath == secureIdDir.absolutePath
+                    )
+            ) {
                 parent.deleteRecursively()
             } else {
                 pdfFile.delete()
@@ -585,9 +682,11 @@ class DocumentRepository(
 
     // Storage diagnostics & cleanup
     suspend fun computeStorageStats(): StorageStats = withContext(Dispatchers.IO) {
-        val docBytes = folderSize(documentsRootDir) + folderSize(exportsRootDir)
+        val secureIdDir = PrivacyGuard.secureIdDocsDir(context)
+        val docBytes = folderSize(documentsRootDir) + folderSize(exportsRootDir) + folderSize(secureIdDir)
         val cacheBytes = folderSize(scanCacheDir)
-        val docFilesCount = documentsRootDir.listFiles()?.size ?: 0
+        val docFilesCount = (documentsRootDir.listFiles()?.size ?: 0) +
+            (secureIdDir.listFiles()?.count { it.isDirectory } ?: 0)
         StorageStats(
             documentCount = docFilesCount,
             totalPdfBytes = docBytes,
@@ -598,6 +697,9 @@ class DocumentRepository(
     suspend fun clearScanCache(): Long = withContext(Dispatchers.IO) {
         val freed = folderSize(scanCacheDir)
         scanCacheDir.listFiles()?.forEach { it.deleteRecursively() }
+        File(context.cacheDir, "id_card_work").listFiles()?.forEach {
+            if (it.name != ".nomedia") it.deleteRecursively()
+        }
         freed
     }
 

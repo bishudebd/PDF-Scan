@@ -1,24 +1,16 @@
 package com.example.engine
 
-import android.app.Activity
 import android.content.Context
-import android.content.Intent
-import android.content.IntentSender
-import android.net.Uri
 import android.os.StatFs
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
-import com.google.android.gms.common.ConnectionResult
-import com.google.android.gms.common.GoogleApiAvailability
-import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
-import com.google.mlkit.vision.documentscanner.GmsDocumentScanning
-import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult
+import com.example.data.model.CropQuad
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.max
-import kotlin.math.min
 
 /**
- * Result of checking storage space and Google Play Services before starting a scan or export.
+ * Result of checking storage space before starting a scan or export.
  */
 sealed class ScannerPreflightStatus {
     data object Ready : ScannerPreflightStatus()
@@ -29,25 +21,6 @@ sealed class ScannerPreflightStatus {
         val availableMb: Long get() = availableBytes / (1024L * 1024L)
         val requiredMb: Long get() = requiredBytes / (1024L * 1024L)
     }
-    data class PlayServicesUnavailable(
-        val statusCode: Int,
-        val errorMessage: String
-    ) : ScannerPreflightStatus()
-}
-
-/**
- * Structured outcome of a Google ML Kit Document Scanner session.
- */
-sealed class MlKitScanOutcome {
-    data class Success(
-        val pageUris: List<Uri>,
-        val pdfUri: Uri?,
-        val pageCount: Int
-    ) : MlKitScanOutcome()
-
-    data object Cancelled : MlKitScanOutcome()
-
-    data class Error(val message: String) : MlKitScanOutcome()
 }
 
 /**
@@ -69,18 +42,12 @@ class StatFsStorageSpaceProvider : StorageSpaceProvider {
 }
 
 /**
- * Dedicated Document Scanning Engine encapsulating:
- * - Google ML Kit Document Scanner client & options configuration (multi-page or single-page rescan)
- * - Google Play Services availability diagnostics
- * - Low-storage pre-flight protection for scanning, JPG export, and PDF generation
- * - Parsing ML Kit Intent results (Success, Cancelled, Error)
+ * Dedicated Document Scanning Engine encapsulating low-storage pre-flight protection
+ * for CameraX multi-page scanning, JPG export, and PDF generation.
  */
 class DocumentScannerEngine(
     private val context: Context,
-    private val storageSpaceProvider: StorageSpaceProvider = StatFsStorageSpaceProvider(),
-    private val playServicesAvailabilityChecker: (Context) -> Int = { ctx ->
-        GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(ctx)
-    }
+    private val storageSpaceProvider: StorageSpaceProvider = StatFsStorageSpaceProvider()
 ) {
     companion object {
         const val MIN_SCAN_STORAGE_BYTES: Long = 50L * 1024L * 1024L // 50 MB minimum for high-res multi-page scans
@@ -102,245 +69,424 @@ class DocumentScannerEngine(
             ScannerPreflightStatus.Ready
         }
     }
-
-    /**
-     * Checks both storage and Google Play Services availability prior to launching ML Kit Document Scanner.
-     */
-    fun checkMlKitPreflight(requiredBytes: Long = MIN_SCAN_STORAGE_BYTES): ScannerPreflightStatus {
-        val storageStatus = checkStorage(requiredBytes)
-        if (storageStatus !is ScannerPreflightStatus.Ready) return storageStatus
-
-        val gpsStatus = try {
-            playServicesAvailabilityChecker(context)
-        } catch (_: Exception) {
-            ConnectionResult.SERVICE_MISSING
-        }
-        return if (gpsStatus == ConnectionResult.SUCCESS) {
-            ScannerPreflightStatus.Ready
-        } else {
-            val reason = when (gpsStatus) {
-                ConnectionResult.SERVICE_MISSING -> "Google Play Services is not installed on this device."
-                ConnectionResult.SERVICE_VERSION_UPDATE_REQUIRED -> "Google Play Services needs an update for Smart Auto-Scan."
-                ConnectionResult.SERVICE_DISABLED -> "Google Play Services is currently disabled."
-                ConnectionResult.SERVICE_INVALID -> "Google Play Services installation is invalid."
-                else -> "Google Play Services is unavailable (code $gpsStatus)."
-            }
-            ScannerPreflightStatus.PlayServicesUnavailable(
-                statusCode = gpsStatus,
-                errorMessage = reason
-            )
-        }
-    }
-
-    /**
-     * Builds configured Google ML Kit GmsDocumentScannerOptions requesting both high-res JPEG pages
-     * and PDF output with full editing, manual cropping, rotation, and automatic capture support.
-     */
-    fun buildMlKitOptions(
-        pageLimit: Int = DEFAULT_MAX_PAGES,
-        allowGalleryImport: Boolean = true
-    ): GmsDocumentScannerOptions {
-        return GmsDocumentScannerOptions.Builder()
-            .setGalleryImportAllowed(allowGalleryImport)
-            .setPageLimit(pageLimit.coerceIn(1, 100))
-            .setResultFormats(
-                GmsDocumentScannerOptions.RESULT_FORMAT_JPEG,
-                GmsDocumentScannerOptions.RESULT_FORMAT_PDF
-            )
-            .setScannerMode(GmsDocumentScannerOptions.SCANNER_MODE_FULL)
-            .build()
-    }
-
-    /**
-     * Requests the IntentSender from Google ML Kit Document Scanner asynchronously,
-     * pre-validating storage and Google Play Services availability.
-     */
-    fun prepareMlKitScanIntent(
-        activity: Activity,
-        pageLimit: Int = DEFAULT_MAX_PAGES,
-        allowGalleryImport: Boolean = true,
-        onIntentReady: (IntentSender) -> Unit,
-        onPreflightFailed: (ScannerPreflightStatus) -> Unit,
-        onError: (String) -> Unit
-    ) {
-        val preflight = checkMlKitPreflight()
-        if (preflight !is ScannerPreflightStatus.Ready) {
-            onPreflightFailed(preflight)
-            return
-        }
-        try {
-            val options = buildMlKitOptions(pageLimit, allowGalleryImport)
-            val client = GmsDocumentScanning.getClient(options)
-            client.getStartScanIntent(activity)
-                .addOnSuccessListener { intentSender ->
-                    onIntentReady(intentSender)
-                }
-                .addOnFailureListener { ex ->
-                    val detail = ex.localizedMessage?.takeIf { it.isNotBlank() }
-                        ?: "ML Kit Document Scanner could not initialize on this device."
-                    onError(detail)
-                }
-        } catch (ex: Exception) {
-            onError(ex.localizedMessage ?: "Failed to launch ML Kit Document Scanner.")
-        }
-    }
-
-    /**
-     * Parses an ActivityResult from the Google ML Kit Document Scanner into a typed [MlKitScanOutcome].
-     */
-    fun parseMlKitActivityResult(resultCode: Int, data: Intent?): MlKitScanOutcome {
-        if (resultCode == Activity.RESULT_CANCELED) {
-            return MlKitScanOutcome.Cancelled
-        }
-        if (resultCode != Activity.RESULT_OK || data == null) {
-            return MlKitScanOutcome.Error("Document scan did not return valid output.")
-        }
-        val scanResult = GmsDocumentScanningResult.fromActivityResultIntent(data)
-            ?: return MlKitScanOutcome.Error("Unable to parse ML Kit Document Scanner output.")
-
-        val pageUris = scanResult.pages?.map { it.imageUri }.orEmpty()
-        val pdfUri = scanResult.pdf?.uri
-        if (pageUris.isEmpty() && pdfUri == null) {
-            return MlKitScanOutcome.Error("No scanned pages were produced.")
-        }
-        return MlKitScanOutcome.Success(
-            pageUris = pageUris,
-            pdfUri = pdfUri,
-            pageCount = max(pageUris.size, scanResult.pdf?.pageCount ?: 0)
-        )
-    }
 }
 
 /**
- * Live state emitted by [DocumentStabilityAnalyzer] during CameraX preview for real automatic capture.
+ * Live state emitted by [DocumentStabilityAnalyzer] during CameraX preview for optional auto-capture.
  */
 data class AutoCaptureDetectionState(
     val documentDetected: Boolean = false,
+    val detectedQuad: CropQuad? = null,
     val isSteady: Boolean = false,
-    val holdProgress: Float = 0f, // 0f..1f toward automatic shutter trigger
-    val guidanceText: String = "Position document inside frame"
+    val isSharp: Boolean = true,
+    val isWellLit: Boolean = true,
+    val isFullyVisible: Boolean = true,
+    val confidence: Float = 0f,
+    val holdProgress: Float = 0f,       // 0f..1f toward automatic shutter trigger
+    val countdownSeconds: Int? = null,  // 3..2..1 short visual countdown when locking
+    val guidanceText: String = "Manual capture · Tap shutter to scan"
 )
 
 /**
- * Real CameraX ImageAnalysis analyzer operating on the Y luminance plane to detect:
- * 1. Clear document/background contrast inside the scan frame
- * 2. Frame-to-frame camera stability (low motion SAD)
- * When both hold steady for [requiredSteadyMs], invokes [onAutoTriggerCapture].
+ * Real CameraX ImageAnalysis analyzer operating on a background executor over the Y luminance plane:
+ * - Strictly disabled (never triggers capture) whenever [isAutoCaptureEnabled] returns false.
+ * - Extracts rotation-corrected upright luminance frames without blocking the UI thread.
+ * - Uses [DocumentBoundaryDetector] to detect all 4 document corners, lighting, partial clipping,
+ *   and Laplacian sharpness (rejecting blurred or partially visible documents).
+ * - Tracks multi-frame stability across consecutive frames and emits a live visual countdown.
+ * - Prevents duplicate automatic captures via cooldown + scene-change gating.
  */
 class DocumentStabilityAnalyzer(
     private val isAutoCaptureEnabled: () -> Boolean,
     private val isCaptureBusy: () -> Boolean,
     private val onStateChanged: (AutoCaptureDetectionState) -> Unit,
     private val onAutoTriggerCapture: () -> Unit,
-    private val requiredSteadyMs: Long = 1100L,
-    private val cooldownMs: Long = 2400L
+    private val requiredSteadyMs: Long = 1200L,
+    private val cooldownMs: Long = 2200L,
+    private val minStableFrames: Int = 3
 ) : ImageAnalysis.Analyzer {
 
     private var previousSample: IntArray? = null
+    private var previousQuad: CropQuad? = null
     private var steadyStartTimeMs: Long = 0L
+    private var stableFrameCount: Int = 0
     private var lastTriggerTimeMs: Long = 0L
     private var lastAnalyzeTimeMs: Long = 0L
+    private var awaitingSceneChangeAfterCapture: Boolean = false
+    private var lastCapturedQuad: CropQuad? = null
+    private var lastCapturedSample: IntArray? = null
+    private var lastReportedEnabled: Boolean = false
 
     override fun analyze(image: ImageProxy) {
         try {
             val now = System.currentTimeMillis()
-            if (now - lastAnalyzeTimeMs < 140L) return
+            if (now - lastAnalyzeTimeMs < 130L) return
             lastAnalyzeTimeMs = now
 
-            if (!isAutoCaptureEnabled() || isCaptureBusy()) {
-                resetSteady()
-                return
-            }
-
-            if (now - lastTriggerTimeMs < cooldownMs) {
-                onStateChanged(
-                    AutoCaptureDetectionState(
-                        documentDetected = true,
-                        isSteady = false,
-                        holdProgress = 0f,
-                        guidanceText = "Captured! Present next page…"
+            val enabled = isAutoCaptureEnabled()
+            if (!enabled) {
+                resetAllState()
+                if (lastReportedEnabled) {
+                    lastReportedEnabled = false
+                    onStateChanged(
+                        AutoCaptureDetectionState(
+                            documentDetected = false,
+                            detectedQuad = null,
+                            isSteady = false,
+                            holdProgress = 0f,
+                            countdownSeconds = null,
+                            guidanceText = "Auto Capture OFF · Tap shutter to scan"
+                        )
                     )
-                )
-                return
-            }
-
-            val yPlane = image.planes.firstOrNull() ?: return
-            val buffer = yPlane.buffer
-            val rowStride = yPlane.rowStride
-            val pixelStride = yPlane.pixelStride
-            val width = image.width
-            val height = image.height
-            if (width < 32 || height < 32) return
-
-            val gridW = 16
-            val gridH = 16
-            val sample = IntArray(gridW * gridH)
-            for (gy in 0 until gridH) {
-                val py = (gy * height) / gridH
-                val rowOffset = py * rowStride
-                for (gx in 0 until gridW) {
-                    val px = (gx * width) / gridW
-                    val idx = rowOffset + px * pixelStride
-                    if (idx in 0 until buffer.limit()) {
-                        sample[gy * gridW + gx] = buffer.get(idx).toInt() and 0xFF
-                    }
                 }
+                return
             }
+            lastReportedEnabled = true
 
-            val eval = evaluateLuminanceGrid(sample, gridW, gridH, previousSample)
-            previousSample = sample
-
-            if (!eval.hasDocumentContrast) {
-                resetSteady()
-                onStateChanged(
-                    AutoCaptureDetectionState(
-                        documentDetected = false,
-                        isSteady = false,
-                        holdProgress = 0f,
-                        guidanceText = "Align document cleanly inside frame"
-                    )
-                )
+            if (isCaptureBusy()) {
+                resetSteadyOnly()
                 return
             }
 
-            if (!eval.isSteady) {
-                steadyStartTimeMs = 0L
-                onStateChanged(
-                    AutoCaptureDetectionState(
-                        documentDetected = true,
-                        isSteady = false,
-                        holdProgress = 0.15f,
-                        guidanceText = "Document detected · Hold still…"
-                    )
-                )
-                return
-            }
-
-            if (steadyStartTimeMs == 0L) {
-                steadyStartTimeMs = now
-            }
-            val elapsed = now - steadyStartTimeMs
-            val progress = (elapsed.toFloat() / requiredSteadyMs).coerceIn(0f, 1f)
-            onStateChanged(
-                AutoCaptureDetectionState(
-                    documentDetected = true,
-                    isSteady = true,
-                    holdProgress = progress,
-                    guidanceText = if (progress >= 0.95f) "Capturing…" else "Hold steady for auto-capture…"
-                )
+            val upright = extractUprightLuminance(image, targetLongEdge = 160) ?: return
+            val nextState = processFrame(
+                lum = upright.luminance,
+                width = upright.width,
+                height = upright.height,
+                nowMs = now
             )
-            if (elapsed >= requiredSteadyMs) {
-                lastTriggerTimeMs = now
-                steadyStartTimeMs = 0L
-                onAutoTriggerCapture()
-            }
+            onStateChanged(nextState)
         } finally {
             image.close()
         }
     }
 
-    private fun resetSteady() {
+    /**
+     * Deterministic frame-processing state machine exposed for direct JVM unit testing
+     * as well as live CameraX [ImageAnalysis] frames.
+     */
+    fun processFrame(
+        lum: IntArray,
+        width: Int,
+        height: Int,
+        nowMs: Long
+    ): AutoCaptureDetectionState {
+        if (!isAutoCaptureEnabled()) {
+            resetAllState()
+            return AutoCaptureDetectionState(
+                documentDetected = false,
+                detectedQuad = null,
+                isSteady = false,
+                holdProgress = 0f,
+                countdownSeconds = null,
+                guidanceText = "Auto Capture OFF · Tap shutter to scan"
+            )
+        }
+
+        if (isCaptureBusy()) {
+            resetSteadyOnly()
+            return AutoCaptureDetectionState(
+                documentDetected = false,
+                detectedQuad = null,
+                isSteady = false,
+                holdProgress = 0f,
+                countdownSeconds = null,
+                guidanceText = "Capturing page…"
+            )
+        }
+
+        val detection = DocumentBoundaryDetector.detectFromLuminance(lum, width, height)
+        val motionDelta = computeMeanFrameDiff(lum, previousSample)
+
+        // Duplicate capture guard: wait for cooldown AND either scene movement or new document
+        if (awaitingSceneChangeAfterCapture) {
+            val inCooldown = (nowMs - lastTriggerTimeMs) < cooldownMs
+            val diffFromCaptured = computeMeanFrameDiff(lum, lastCapturedSample)
+            val quadChanged = if (detection.quad != null && lastCapturedQuad != null) {
+                CropGeometry.maxCornerDelta(detection.quad, lastCapturedQuad!!) > 0.07f
+            } else {
+                !detection.detected
+            }
+
+            if (inCooldown || (!quadChanged && diffFromCaptured < 15f)) {
+                previousSample = lum.copyOf()
+                previousQuad = detection.quad
+                return AutoCaptureDetectionState(
+                    documentDetected = detection.detected,
+                    detectedQuad = detection.quad,
+                    isSteady = false,
+                    isSharp = detection.isSharp,
+                    isWellLit = detection.isWellLit,
+                    isFullyVisible = detection.isFullyVisible,
+                    confidence = detection.confidence,
+                    holdProgress = 0f,
+                    countdownSeconds = null,
+                    guidanceText = "Captured! Present next page…"
+                )
+            } else {
+                awaitingSceneChangeAfterCapture = false
+                lastCapturedQuad = null
+                lastCapturedSample = null
+            }
+        }
+
+        if (!detection.detected || detection.quad == null) {
+            resetSteadyOnly()
+            previousSample = lum.copyOf()
+            previousQuad = null
+            val msg = if (!detection.isWellLit) {
+                "Improve lighting · Point camera at document"
+            } else {
+                "Align all 4 document corners inside frame"
+            }
+            return AutoCaptureDetectionState(
+                documentDetected = false,
+                detectedQuad = null,
+                isSteady = false,
+                isSharp = false,
+                isWellLit = detection.isWellLit,
+                isFullyVisible = false,
+                confidence = detection.confidence,
+                holdProgress = 0f,
+                countdownSeconds = null,
+                guidanceText = msg
+            )
+        }
+
+        val quad = detection.quad
+
+        if (!detection.isWellLit) {
+            resetSteadyOnly()
+            previousSample = lum.copyOf()
+            previousQuad = quad
+            return AutoCaptureDetectionState(
+                documentDetected = true,
+                detectedQuad = quad,
+                isSteady = false,
+                isSharp = detection.isSharp,
+                isWellLit = false,
+                isFullyVisible = detection.isFullyVisible,
+                confidence = detection.confidence,
+                holdProgress = 0f,
+                countdownSeconds = null,
+                guidanceText = if (detection.meanLuminance < 45f) "Too dark · Turn on flash or add light" else "Too bright · Reduce glare on page"
+            )
+        }
+
+        if (!detection.isFullyVisible) {
+            resetSteadyOnly()
+            previousSample = lum.copyOf()
+            previousQuad = quad
+            return AutoCaptureDetectionState(
+                documentDetected = true,
+                detectedQuad = quad,
+                isSteady = false,
+                isSharp = detection.isSharp,
+                isWellLit = true,
+                isFullyVisible = false,
+                confidence = detection.confidence,
+                holdProgress = 0f,
+                countdownSeconds = null,
+                guidanceText = "Move back · Keep entire document inside frame"
+            )
+        }
+
+        if (!detection.isSharp) {
+            resetSteadyOnly()
+            previousSample = lum.copyOf()
+            previousQuad = quad
+            return AutoCaptureDetectionState(
+                documentDetected = true,
+                detectedQuad = quad,
+                isSteady = false,
+                isSharp = false,
+                isWellLit = true,
+                isFullyVisible = true,
+                confidence = detection.confidence,
+                holdProgress = 0f,
+                countdownSeconds = null,
+                guidanceText = "Blurry image · Hold steady to focus"
+            )
+        }
+
+        if (detection.confidence < 0.35f) {
+            resetSteadyOnly()
+            previousSample = lum.copyOf()
+            previousQuad = quad
+            return AutoCaptureDetectionState(
+                documentDetected = true,
+                detectedQuad = quad,
+                isSteady = false,
+                isSharp = true,
+                isWellLit = true,
+                isFullyVisible = true,
+                confidence = detection.confidence,
+                holdProgress = 0f,
+                countdownSeconds = null,
+                guidanceText = "Center document against contrasting surface"
+            )
+        }
+
+        val prevQuad = previousQuad
+        val cornerDrift = if (prevQuad != null) CropGeometry.maxCornerDelta(quad, prevQuad) else 1f
+        val isFrameSteady = prevQuad != null && cornerDrift <= 0.032f && motionDelta <= 10f
+
+        previousSample = lum.copyOf()
+        previousQuad = quad
+
+        if (!isFrameSteady) {
+            steadyStartTimeMs = nowMs
+            stableFrameCount = 1
+            return AutoCaptureDetectionState(
+                documentDetected = true,
+                detectedQuad = quad,
+                isSteady = false,
+                isSharp = true,
+                isWellLit = true,
+                isFullyVisible = true,
+                confidence = detection.confidence,
+                holdProgress = 0.08f,
+                countdownSeconds = 3,
+                guidanceText = "Document detected · Hold still…"
+            )
+        }
+
+        if (steadyStartTimeMs == 0L) {
+            steadyStartTimeMs = nowMs
+        }
+        stableFrameCount++
+
+        val elapsed = (nowMs - steadyStartTimeMs).coerceAtLeast(0L)
+        val timeProgress = (elapsed.toFloat() / requiredSteadyMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
+        val frameProgress = (stableFrameCount.toFloat() / minStableFrames.coerceAtLeast(1)).coerceIn(0f, 1f)
+        val progress = minOf(timeProgress, frameProgress)
+
+        val remainingMs = (requiredSteadyMs - elapsed).coerceAtLeast(0L)
+        val countdown = if (progress >= 1f) {
+            null
+        } else {
+            val stepMs = (requiredSteadyMs / 3.0).coerceAtLeast(100.0)
+            ceil(remainingMs / stepMs).toInt().coerceIn(1, 3)
+        }
+
+        if (elapsed >= requiredSteadyMs && stableFrameCount >= minStableFrames) {
+            lastTriggerTimeMs = nowMs
+            awaitingSceneChangeAfterCapture = true
+            lastCapturedQuad = quad
+            lastCapturedSample = lum.copyOf()
+            resetSteadyOnly()
+            onAutoTriggerCapture()
+            return AutoCaptureDetectionState(
+                documentDetected = true,
+                detectedQuad = quad,
+                isSteady = true,
+                isSharp = true,
+                isWellLit = true,
+                isFullyVisible = true,
+                confidence = detection.confidence,
+                holdProgress = 1f,
+                countdownSeconds = null,
+                guidanceText = "Capturing…"
+            )
+        }
+
+        return AutoCaptureDetectionState(
+            documentDetected = true,
+            detectedQuad = quad,
+            isSteady = true,
+            isSharp = true,
+            isWellLit = true,
+            isFullyVisible = true,
+            confidence = detection.confidence,
+            holdProgress = progress,
+            countdownSeconds = countdown,
+            guidanceText = if (countdown != null) "Hold steady · Capturing in $countdown…" else "Capturing…"
+        )
+    }
+
+    /** Explicitly clears post-capture latch (e.g., when user switches pages or toggles mode). */
+    fun resetAllState() {
         steadyStartTimeMs = 0L
+        stableFrameCount = 0
+        previousSample = null
+        previousQuad = null
+        awaitingSceneChangeAfterCapture = false
+        lastCapturedQuad = null
+        lastCapturedSample = null
+    }
+
+    private fun resetSteadyOnly() {
+        steadyStartTimeMs = 0L
+        stableFrameCount = 0
+    }
+
+    private data class UprightLuminance(val luminance: IntArray, val width: Int, val height: Int)
+
+    /**
+     * Downsamples the CameraX Y-plane directly into an upright luminance grid matching
+     * [ImageProxy.getImageInfo]'s rotationDegrees so detected quad coordinates align with PreviewView.
+     */
+    private fun extractUprightLuminance(image: ImageProxy, targetLongEdge: Int): UprightLuminance? {
+        val yPlane = image.planes.firstOrNull() ?: return null
+        val buffer = yPlane.buffer
+        val rowStride = yPlane.rowStride
+        val pixelStride = yPlane.pixelStride
+        val srcW = image.width
+        val srcH = image.height
+        if (srcW < 32 || srcH < 32) return null
+
+        val rotation = ((image.imageInfo.rotationDegrees % 360) + 360) % 360
+        val swapDims = rotation == 90 || rotation == 270
+        val uprightSrcW = if (swapDims) srcH else srcW
+        val uprightSrcH = if (swapDims) srcW else srcH
+
+        val scale = targetLongEdge.toFloat() / max(uprightSrcW, uprightSrcH).toFloat()
+        val dstW = (uprightSrcW * scale).toInt().coerceAtLeast(32)
+        val dstH = (uprightSrcH * scale).toInt().coerceAtLeast(32)
+        val out = IntArray(dstW * dstH)
+        val limit = buffer.limit()
+
+        for (dy in 0 until dstH) {
+            val uy = (dy * uprightSrcH) / dstH
+            val dstRow = dy * dstW
+            for (dx in 0 until dstW) {
+                val ux = (dx * uprightSrcW) / dstW
+                val sx: Int
+                val sy: Int
+                when (rotation) {
+                    90 -> {
+                        sx = uy
+                        sy = srcH - 1 - ux
+                    }
+                    180 -> {
+                        sx = srcW - 1 - ux
+                        sy = srcH - 1 - uy
+                    }
+                    270 -> {
+                        sx = srcW - 1 - uy
+                        sy = ux
+                    }
+                    else -> {
+                        sx = ux
+                        sy = uy
+                    }
+                }
+                val idx = sy.coerceIn(0, srcH - 1) * rowStride + sx.coerceIn(0, srcW - 1) * pixelStride
+                if (idx in 0 until limit) {
+                    out[dstRow + dx] = buffer.get(idx).toInt() and 0xFF
+                }
+            }
+        }
+        return UprightLuminance(out, dstW, dstH)
+    }
+
+    private fun computeMeanFrameDiff(current: IntArray, previous: IntArray?): Float {
+        if (previous == null || previous.size != current.size || current.isEmpty()) return 999f
+        var diffSum = 0L
+        for (i in current.indices) {
+            diffSum += abs(current[i] - previous[i])
+        }
+        return diffSum.toFloat() / current.size
     }
 
     companion object {
@@ -353,8 +499,6 @@ class DocumentStabilityAnalyzer(
 
         /**
          * Pure deterministic luminance-grid evaluation (unit-tested directly in JVM tests).
-         * Compares inner page zone against outer border ring for document contrast,
-         * and computes mean absolute difference vs previous frame for camera stillness.
          */
         fun evaluateLuminanceGrid(
             current: IntArray,
@@ -407,3 +551,4 @@ class DocumentStabilityAnalyzer(
         }
     }
 }
+

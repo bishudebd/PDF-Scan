@@ -22,12 +22,10 @@ import com.example.data.repository.DocumentRepository
 import com.example.engine.DocumentScannerEngine
 import com.example.engine.DocumentStabilityAnalyzer
 import com.example.engine.ImageProcessor
-import com.example.engine.MlKitScanOutcome
 import com.example.engine.OcrEngine
 import com.example.engine.PdfEngine
 import com.example.engine.ScannerPreflightStatus
 import com.example.ui.viewmodel.ScannerEditorViewModel
-import com.google.android.gms.common.ConnectionResult
 import android.graphics.pdf.PdfDocument
 import android.os.Looper
 import kotlinx.coroutines.delay
@@ -217,47 +215,20 @@ class DocumentScannerEngineTest {
     }
 
     @Test
-    fun `low storage and play services preflight checks return accurate typed states`() {
+    fun `low storage preflight check returns accurate typed states`() {
         val lowStorageEngine = DocumentScannerEngine(
             context = context,
-            storageSpaceProvider = { 12L * 1024L * 1024L },
-            playServicesAvailabilityChecker = { ConnectionResult.SUCCESS }
+            storageSpaceProvider = { 12L * 1024L * 1024L }
         )
         val storageStatus = lowStorageEngine.checkStorage()
         assertTrue(storageStatus is ScannerPreflightStatus.LowStorage)
         assertEquals(12L, (storageStatus as ScannerPreflightStatus.LowStorage).availableMb)
 
-        val missingGmsEngine = DocumentScannerEngine(
-            context = context,
-            storageSpaceProvider = { 500L * 1024L * 1024L },
-            playServicesAvailabilityChecker = { ConnectionResult.SERVICE_MISSING }
-        )
-        val gmsStatus = missingGmsEngine.checkMlKitPreflight()
-        assertTrue(gmsStatus is ScannerPreflightStatus.PlayServicesUnavailable)
-        assertEquals(
-            ConnectionResult.SERVICE_MISSING,
-            (gmsStatus as ScannerPreflightStatus.PlayServicesUnavailable).statusCode
-        )
-
         val readyEngine = DocumentScannerEngine(
             context = context,
-            storageSpaceProvider = { 500L * 1024L * 1024L },
-            playServicesAvailabilityChecker = { ConnectionResult.SUCCESS }
+            storageSpaceProvider = { 500L * 1024L * 1024L }
         )
-        assertEquals(ScannerPreflightStatus.Ready, readyEngine.checkMlKitPreflight())
-        assertNotNull(readyEngine.buildMlKitOptions(pageLimit = 50))
-        assertNotNull(readyEngine.buildMlKitOptions(pageLimit = 1))
-    }
-
-    @Test
-    fun `ml kit result parser handles cancellation and invalid data safely`() {
-        val engine = DocumentScannerEngine(context)
-
-        val cancelled = engine.parseMlKitActivityResult(Activity.RESULT_CANCELED, null)
-        assertEquals(MlKitScanOutcome.Cancelled, cancelled)
-
-        val missingIntent = engine.parseMlKitActivityResult(Activity.RESULT_OK, null)
-        assertTrue(missingIntent is MlKitScanOutcome.Error)
+        assertEquals(ScannerPreflightStatus.Ready, readyEngine.checkStorage())
     }
 
     @Test
@@ -418,8 +389,7 @@ class DocumentScannerEngineTest {
         var fakeFreeBytes = 500L * 1024L * 1024L
         val engine = DocumentScannerEngine(
             context = context,
-            storageSpaceProvider = { fakeFreeBytes },
-            playServicesAvailabilityChecker = { ConnectionResult.SUCCESS }
+            storageSpaceProvider = { fakeFreeBytes }
         )
         val viewModel = ScannerEditorViewModel(
             repository = repository,
@@ -452,11 +422,6 @@ class DocumentScannerEngineTest {
         waitUntil { !viewModel.uiState.value.isRescanningPage }
         assertEquals(3, viewModel.uiState.value.pages.size)
         assertEquals(p2Rescan.absolutePath, viewModel.uiState.value.pages[1].rawImagePath)
-
-        // Cancellation preserves existing pages
-        viewModel.handleMlKitOutcome(MlKitScanOutcome.Cancelled) {}
-        assertEquals(3, viewModel.uiState.value.pages.size)
-        assertNotNull(viewModel.uiState.value.infoMessage)
 
         // Delete page
         viewModel.removePage(0)
