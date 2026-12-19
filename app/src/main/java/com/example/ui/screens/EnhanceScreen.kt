@@ -10,12 +10,16 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
@@ -86,6 +90,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.data.model.ExportImageFormat
 import com.example.data.model.PageSizeOption
+import com.example.data.model.PdfExportSizePreset
 import com.example.data.model.PdfQuality
 import com.example.data.model.ScanFilter
 import com.example.engine.FileShareHelper
@@ -155,6 +160,7 @@ fun EnhanceScreen(
             modifier = Modifier.testTag("enhance_screen"),
             snackbarHost = { SnackbarHost(snackbarHostState) },
             containerColor = MaterialTheme.colorScheme.surfaceVariant,
+            contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
             topBar = {
                 TopAppBar(
                     title = {
@@ -173,7 +179,7 @@ fun EnhanceScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "${state.pages.size} page(s) · ${state.pageSize.name} · ${state.pdfQuality.label}",
+                                    text = "${state.pages.size} page(s) · ${state.pageSize.name} · Max ${FileShareHelper.formatFileSize(state.maxExportSizeBytes)}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -643,6 +649,9 @@ fun EnhanceScreen(
     }
 
     if (showSaveOptionsDialog) {
+        var customMbText by remember(state.maxExportSizeBytes) {
+            mutableStateOf(String.format("%.1f", state.maxExportSizeBytes.toDouble() / (1024.0 * 1024.0)))
+        }
         AlertDialog(
             onDismissRequest = { showSaveOptionsDialog = false },
             title = { Text("Document Output Settings") },
@@ -676,10 +685,70 @@ fun EnhanceScreen(
                             )
                         }
                     }
+                    Text("Max PDF Export Size (5 MB Default)", style = MaterialTheme.typography.labelMedium)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(PdfExportSizePreset.entries) { preset ->
+                            FilterChip(
+                                selected = state.exportSizePreset == preset,
+                                onClick = { viewModel.updateExportSizePreset(preset) },
+                                label = { Text(preset.label) }
+                            )
+                        }
+                    }
+                    if (state.exportSizePreset == PdfExportSizePreset.CUSTOM) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = customMbText,
+                                onValueChange = { customMbText = it },
+                                label = { Text("Target Max MB") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = {
+                                customMbText.toDoubleOrNull()?.let { viewModel.updateCustomMaxExportMb(it) }
+                            }) {
+                                Text("Apply")
+                            }
+                        }
+                    }
                 }
             },
             confirmButton = {
                 Button(onClick = { showSaveOptionsDialog = false }) { Text("Done") }
+            }
+        )
+    }
+
+    state.oversizedWarning?.let { warning ->
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissOversizedWarning() },
+            icon = { Icon(Icons.Filled.WarningAmber, null, tint = AccentAmber) },
+            title = { Text("PDF Exceeds Size Limit") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(warning.warningMessage)
+                    Text(
+                        text = "Actual: ${FileShareHelper.formatFileSize(warning.actualBytes)} · Limit: ${FileShareHelper.formatFileSize(warning.limitBytes)} · ${warning.pageCount} page(s)",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { viewModel.compressFurtherAndSave(onSavedDocument) },
+                    colors = ButtonDefaults.buttonColors(containerColor = CobaltBlue),
+                    modifier = Modifier.testTag("enhance_compress_further_button")
+                ) {
+                    Text("Compress Further")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.dismissOversizedWarning() }) { Text("Cancel") }
             }
         )
     }

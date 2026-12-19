@@ -12,6 +12,7 @@ import com.example.data.local.ScannedDocumentEntity
 import com.example.data.model.DraftScanPage
 import com.example.data.model.ExportImageFormat
 import com.example.data.model.PageSizeOption
+import com.example.data.model.PdfExportSizePreset
 import com.example.data.model.PdfQuality
 import com.example.data.model.ScanFilter
 import com.example.engine.CompressResult
@@ -20,6 +21,7 @@ import com.example.engine.IdCardPdfExportResult
 import com.example.engine.ImageProcessor
 import com.example.engine.OcrEngine
 import com.example.engine.PdfEngine
+import com.example.engine.PdfSizeEnforcementResult
 import com.example.engine.PrivacyGuard
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -32,6 +34,24 @@ data class StorageStats(
     val totalPdfBytes: Long,
     val totalCacheBytes: Long
 )
+
+sealed interface DraftPdfSaveOutcome {
+    data class Saved(
+        val documentId: Long,
+        val actualBytes: Long,
+        val wasOptimized: Boolean
+    ) : DraftPdfSaveOutcome
+
+    data class OversizedWarning(
+        val pendingPdfFile: File,
+        val actualBytes: Long,
+        val limitBytes: Long,
+        val pageCount: Int,
+        val warningMessage: String
+    ) : DraftPdfSaveOutcome
+
+    data class Failed(val message: String) : DraftPdfSaveOutcome
+}
 
 class DocumentRepository(
     private val context: Context,
@@ -121,7 +141,13 @@ class DocumentRepository(
         val safeTitle = title.trim().ifEmpty { FileShareHelper.generateDefaultDocTitle() }
         val fileSafeName = safeTitle.replace(Regex("[^a-zA-Z0-9._-]"), "_")
         val pdfFile = File(sessionFolder, "${fileSafeName}.pdf")
-        val pdfOk = pdfEngine.generatePdfFromImages(finalImagePaths, pdfFile, pageSize, quality)
+        val pdfOk = pdfEngine.generatePdfFromImages(
+            imagePaths = finalImagePaths,
+            outputPdfFile = pdfFile,
+            pageSize = pageSize,
+            quality = quality,
+            maxSizeBytes = PdfExportSizePreset.DEFAULT_MAX_PDF_EXPORT_BYTES
+        )
         if (!pdfOk) return@withContext null
 
         val thumbFile = File(sessionFolder, "thumbnail.jpg")
@@ -159,6 +185,163 @@ class DocumentRepository(
         val docId = dao.insertDocument(entity)
         dao.insertPages(savedPageEntities.map { it.copy(documentId = docId) })
         docId
+    }
+
+    /**
+     * Strictly enforces [maxSizeBytes] (default 5 MB) when saving a draft scan session.
+     * Never silently claims success for an oversized PDF; returns [DraftPdfSaveOutcome.OversizedWarning]
+     * with real measured disk bytes so the user can compress further or split.
+     */
+    suspend fun saveDraftSessionWithSizeCheck(
+        title: String,
+        pages: List<DraftScanPage>,
+        pageSize: PageSizeOption,
+        quality: PdfQuality,
+        maxSizeBytes: Long = PdfExportSizePreset.DEFAULT_MAX_PDF_EXPORT_BYTES,
+        folderId: Long? = null,
+        existingDocumentId: Long? = null
+    ): DraftPdfSaveOutcome = withContext(Dispatchers.IO) {
+        if (pages.isEmpty()) return@withContext DraftPdfSaveOutcome.Failed("No pages to save.")
+
+        val sessionFolder = File(documentsRootDir, "doc_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}")
+        sessionFolder.mkdirs()
+
+        val savedPageEntities = mutableListOf<DocumentPageEntity>()
+        val finalImagePaths = mutableListOf<String>()
+
+        pages.forEachIndexed { idx, draft ->
+            val persistedOriginal = File(sessionFolder, "page_${idx + 1}_orig.jpg")
+            val persistedEnhanced = File(sessionFolder, "page_${idx + 1}_final.jpg")
+
+            val origFile = File(draft.rawImagePath)
+            if (origFile.exists()) origFile.copyTo(persistedOriginal, overwrite = true)
+
+            val finalSource = File(draft.displayPath)
+            if (finalSource.exists()) {
+                finalSource.copyTo(persistedEnhanced, overwrite = true)
+            } else if (persistedOriginal.exists()) {
+                persistedOriginal.copyTo(persistedEnhanced, overwrite = true)
+            }
+
+            if (persistedEnhanced.exists()) {
+                finalImagePaths.add(persistedEnhanced.absolutePath)
+                savedPageEntities.add(
+                    DocumentPageEntity(
+                        documentId = 0L,
+                        pageIndex = idx,
+                        imagePath = persistedEnhanced.absolutePath,
+                        originalImagePath = if (persistedOriginal.exists()) persistedOriginal.absolutePath else persistedEnhanced.absolutePath,
+                        filterName = draft.filter.name,
+                        rotationDegrees = draft.rotationDegrees
+                    )
+                )
+            }
+        }
+        if (finalImagePaths.isEmpty()) {
+            sessionFolder.deleteRecursively()
+            return@withContext DraftPdfSaveOutcome.Failed("No readable page images found.")
+        }
+
+        val safeTitle = title.trim().ifEmpty { FileShareHelper.generateDefaultDocTitle() }
+        val fileSafeName = safeTitle.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val pdfFile = File(sessionFolder, "${fileSafeName}.pdf")
+
+        when (
+            val res = pdfEngine.generateSizeControlledPdfFromImages(
+                imagePaths = finalImagePaths,
+                outputPdfFile = pdfFile,
+                pageSize = pageSize,
+                quality = quality,
+                maxSizeBytes = maxSizeBytes
+            )
+        ) {
+            is PdfSizeEnforcementResult.WithinLimit -> {
+                val thumbFile = File(sessionFolder, "thumbnail.jpg")
+                imageProcessor.createThumbnail(finalImagePaths.first(), thumbFile.absolutePath)
+                val now = System.currentTimeMillis()
+                val docId = if (existingDocumentId != null) {
+                    val existing = dao.getDocumentById(existingDocumentId)
+                    if (existing != null) {
+                        dao.updateDocument(
+                            existing.copy(
+                                title = safeTitle,
+                                pdfPath = pdfFile.absolutePath,
+                                thumbnailPath = if (thumbFile.exists()) thumbFile.absolutePath else finalImagePaths.first(),
+                                pageCount = finalImagePaths.size,
+                                fileSizeBytes = res.actualBytes,
+                                updatedAt = now
+                            )
+                        )
+                        dao.deletePagesForDocument(existingDocumentId)
+                        dao.insertPages(savedPageEntities.map { it.copy(documentId = existingDocumentId) })
+                        existingDocumentId
+                    } else null
+                } else null
+
+                val finalId = docId ?: run {
+                    val inserted = dao.insertDocument(
+                        ScannedDocumentEntity(
+                            title = safeTitle,
+                            pdfPath = pdfFile.absolutePath,
+                            thumbnailPath = if (thumbFile.exists()) thumbFile.absolutePath else finalImagePaths.first(),
+                            pageCount = finalImagePaths.size,
+                            fileSizeBytes = res.actualBytes,
+                            folderId = folderId,
+                            createdAt = now,
+                            updatedAt = now
+                        )
+                    )
+                    dao.insertPages(savedPageEntities.map { it.copy(documentId = inserted) })
+                    inserted
+                }
+                DraftPdfSaveOutcome.Saved(finalId, res.actualBytes, res.wasOptimized)
+            }
+            is PdfSizeEnforcementResult.ExceedsLimit -> {
+                DraftPdfSaveOutcome.OversizedWarning(
+                    pendingPdfFile = res.file,
+                    actualBytes = res.actualBytes,
+                    limitBytes = res.limitBytes,
+                    pageCount = res.pageCount,
+                    warningMessage = res.warningMessage
+                )
+            }
+            is PdfSizeEnforcementResult.Failed -> {
+                sessionFolder.deleteRecursively()
+                DraftPdfSaveOutcome.Failed(res.message)
+            }
+        }
+    }
+
+    /**
+     * Safely updates Room metadata & thumbnail after an in-place atomic SAVE in the Existing PDF Editor.
+     */
+    suspend fun updateExistingDocumentAfterSave(
+        documentId: Long,
+        updatedPdfFile: File,
+        newPageCount: Int,
+        newTitle: String? = null
+    ): Boolean = withContext(Dispatchers.IO) {
+        val existing = dao.getDocumentById(documentId) ?: return@withContext false
+        if (!updatedPdfFile.exists() || updatedPdfFile.length() < 32L) return@withContext false
+
+        val parentDir = updatedPdfFile.parentFile ?: documentsRootDir
+        val thumbFile = File(parentDir, "thumbnail_${System.currentTimeMillis()}.jpg")
+        val firstBmp = pdfEngine.renderPdfPage(updatedPdfFile, 0, targetWidth = 420)
+        if (firstBmp != null) {
+            imageProcessor.saveBitmap(firstBmp, thumbFile, ExportImageFormat.JPG, 82)
+            firstBmp.recycle()
+        }
+
+        val updated = existing.copy(
+            title = newTitle?.trim()?.takeIf { it.isNotEmpty() } ?: existing.title,
+            pdfPath = updatedPdfFile.absolutePath,
+            thumbnailPath = if (thumbFile.exists()) thumbFile.absolutePath else existing.thumbnailPath,
+            pageCount = newPageCount.coerceAtLeast(1),
+            fileSizeBytes = updatedPdfFile.length(),
+            updatedAt = System.currentTimeMillis()
+        )
+        dao.updateDocument(updated)
+        true
     }
 
     /**
@@ -601,6 +784,101 @@ class DocumentRepository(
         dao.moveDocumentToFolder(documentId, folderId)
     }
 
+    suspend fun moveDocumentsToFolder(documentIds: List<Long>, folderId: Long?) {
+        if (documentIds.isNotEmpty()) {
+            dao.moveDocumentsToFolder(documentIds, folderId)
+        }
+    }
+
+    suspend fun toggleDocumentFavorite(documentId: Long): Boolean {
+        val doc = dao.getDocumentById(documentId) ?: return false
+        val next = !doc.isFavorite
+        dao.setDocumentFavorite(documentId, next)
+        return next
+    }
+
+    suspend fun setDocumentsFavorite(documentIds: List<Long>, isFavorite: Boolean) {
+        if (documentIds.isNotEmpty()) {
+            dao.setDocumentsFavorite(documentIds, isFavorite)
+        }
+    }
+
+    /**
+     * Creates an independent physical copy of a saved document (PDF, thumbnail, and page metadata)
+     * so editing or deleting the copy never affects the original.
+     */
+    suspend fun copyDocument(documentId: Long, customTitle: String? = null): Long? = withContext(Dispatchers.IO) {
+        val docWithPages = dao.getDocumentWithPages(documentId) ?: return@withContext null
+        val src = docWithPages.document
+        val srcPdf = File(src.pdfPath)
+        if (!srcPdf.exists()) return@withContext null
+
+        val copyFolder = File(documentsRootDir, "doc_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}")
+        copyFolder.mkdirs()
+
+        val copyTitle = customTitle?.trim()?.takeIf { it.isNotEmpty() } ?: "${src.title} (Copy)"
+        val fileSafeName = copyTitle.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val destPdf = File(copyFolder, "$fileSafeName.pdf")
+        srcPdf.copyTo(destPdf, overwrite = true)
+
+        val srcThumb = File(src.thumbnailPath)
+        val destThumb = File(copyFolder, "thumbnail.jpg")
+        val thumbPath = if (srcThumb.exists()) {
+            srcThumb.copyTo(destThumb, overwrite = true)
+            destThumb.absolutePath
+        } else {
+            ""
+        }
+
+        val now = System.currentTimeMillis()
+        val newDocId = dao.insertDocument(
+            ScannedDocumentEntity(
+                title = copyTitle,
+                pdfPath = destPdf.absolutePath,
+                thumbnailPath = thumbPath,
+                pageCount = src.pageCount,
+                fileSizeBytes = destPdf.length(),
+                folderId = src.folderId,
+                ocrText = src.ocrText,
+                isSigned = src.isSigned,
+                isFavorite = src.isFavorite,
+                createdAt = now,
+                updatedAt = now
+            )
+        )
+
+        if (docWithPages.orderedPages.isNotEmpty()) {
+            val copiedPages = docWithPages.orderedPages.mapIndexed { idx, p ->
+                val imgSrc = File(p.imagePath)
+                val imgDest = File(copyFolder, "page_${idx + 1}_final.jpg")
+                if (imgSrc.exists()) imgSrc.copyTo(imgDest, overwrite = true)
+
+                val origSrc = File(p.originalImagePath)
+                val origDest = File(copyFolder, "page_${idx + 1}_orig.jpg")
+                if (origSrc.exists()) origSrc.copyTo(origDest, overwrite = true)
+
+                DocumentPageEntity(
+                    documentId = newDocId,
+                    pageIndex = idx,
+                    imagePath = if (imgDest.exists()) imgDest.absolutePath else p.imagePath,
+                    originalImagePath = if (origDest.exists()) origDest.absolutePath else p.originalImagePath,
+                    filterName = p.filterName,
+                    rotationDegrees = p.rotationDegrees
+                )
+            }
+            dao.insertPages(copiedPages)
+        }
+        newDocId
+    }
+
+    suspend fun copyDocuments(documentIds: List<Long>): List<Long> = withContext(Dispatchers.IO) {
+        documentIds.mapNotNull { copyDocument(it) }
+    }
+
+    suspend fun deleteDocuments(documentIds: List<Long>) = withContext(Dispatchers.IO) {
+        documentIds.forEach { deleteDocument(it) }
+    }
+
     suspend fun updateDocumentOcrText(documentId: Long, ocrText: String) {
         dao.updateOcrText(documentId, ocrText)
     }
@@ -662,11 +940,13 @@ class DocumentRepository(
         }
     }
 
-    // Folders
-    suspend fun createFolder(name: String, colorArgb: Long): Long {
+    // Folders & Subfolders
+    suspend fun createFolder(name: String, colorArgb: Long, parentFolderId: Long? = null): Long {
         val trimmed = name.trim()
         if (trimmed.isEmpty()) return -1L
-        return dao.insertFolder(FolderEntity(name = trimmed, colorArgb = colorArgb))
+        return dao.insertFolder(
+            FolderEntity(name = trimmed, colorArgb = colorArgb, parentFolderId = parentFolderId)
+        )
     }
 
     suspend fun updateFolder(folderId: Long, name: String, colorArgb: Long) {
@@ -677,6 +957,9 @@ class DocumentRepository(
     }
 
     suspend fun deleteFolder(folderId: Long) {
+        val existing = dao.getFolderById(folderId)
+        // Promote any child subfolders up to the deleted folder's parent so none are orphaned
+        dao.reparentSubfolders(oldParentId = folderId, newParentId = existing?.parentFolderId)
         dao.deleteFolderById(folderId)
     }
 

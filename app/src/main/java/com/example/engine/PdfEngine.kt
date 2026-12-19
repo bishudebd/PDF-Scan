@@ -13,7 +13,12 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import com.example.data.model.ExportImageFormat
 import com.example.data.model.PageSizeOption
+import com.example.data.model.PdfExportSizePreset
 import com.example.data.model.PdfQuality
+import com.tom_roush.pdfbox.io.MemoryUsageSetting
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.rendering.ImageType
+import com.tom_roush.pdfbox.rendering.PDFRenderer as PdfBoxRenderer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -30,8 +35,8 @@ data class CompressResult(
 )
 
 /**
- * Native Android PdfDocument & PdfRenderer engine powering:
- * - Multi-page high-quality PDF creation (A4 / Letter / Fit-to-Image)
+ * Native Android PdfDocument, PdfRenderer & PDFBox size-controlled PDF engine powering:
+ * - Multi-page high-quality PDF creation with strict max byte limit (5 MB default)
  * - PDF page rendering for Preview
  * - PDF to Images export (JPG & PNG)
  * - Merge multiple PDFs
@@ -41,77 +46,49 @@ data class CompressResult(
  */
 class PdfEngine(
     private val context: Context,
-    private val imageProcessor: ImageProcessor
+    private val imageProcessor: ImageProcessor,
+    private val sizeEnforcer: PdfExportSizeEnforcer = PdfExportSizeEnforcer(context, imageProcessor)
 ) {
 
     /**
-     * Generates a multi-page PDF file from image file paths using Android PdfDocument.
+     * Generates a multi-page PDF from images while strictly enforcing [maxSizeBytes]
+     * (default 5 MB = 5,242,880 bytes) and returning the exact measured [PdfSizeEnforcementResult].
+     */
+    suspend fun generateSizeControlledPdfFromImages(
+        imagePaths: List<String>,
+        outputPdfFile: File,
+        pageSize: PageSizeOption = PageSizeOption.A4,
+        quality: PdfQuality = PdfQuality.HIGH,
+        maxSizeBytes: Long = PdfExportSizePreset.DEFAULT_MAX_PDF_EXPORT_BYTES,
+        onProgress: (PdfProgress) -> Unit = {}
+    ): PdfSizeEnforcementResult = sizeEnforcer.generateSizeControlledPdfFromImages(
+        imagePaths = imagePaths,
+        outputPdf = outputPdfFile,
+        pageSize = pageSize,
+        startingQuality = quality,
+        maxSizeBytes = maxSizeBytes,
+        onProgress = onProgress
+    )
+
+    /**
+     * Generates a multi-page PDF file from image file paths with strict size control (5 MB default).
      */
     suspend fun generatePdfFromImages(
         imagePaths: List<String>,
         outputPdfFile: File,
         pageSize: PageSizeOption = PageSizeOption.A4,
-        quality: PdfQuality = PdfQuality.HIGH
-    ): Boolean = withContext(Dispatchers.IO) {
-        if (imagePaths.isEmpty()) return@withContext false
-        val pdfDocument = PdfDocument()
-        try {
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-
-            imagePaths.forEachIndexed { index, path ->
-                val rawBitmap = imageProcessor.decodeSampledBitmapFromFile(path, quality.maxDimensionPx)
-                    ?: return@forEachIndexed
-                // Re-compress bitmap at target JPEG quality to keep PDF file size tightly optimized
-                val compressedBitmap = recompressForPdf(rawBitmap, quality.jpegQuality)
-                if (compressedBitmap != rawBitmap) rawBitmap.recycle()
-
-                val pageWidth: Int
-                val pageHeight: Int
-                when (pageSize) {
-                    PageSizeOption.AUTO -> {
-                        val scale = min(1f, 842f / maxOf(compressedBitmap.width, compressedBitmap.height))
-                        pageWidth = (compressedBitmap.width * scale).roundToInt().coerceAtLeast(200)
-                        pageHeight = (compressedBitmap.height * scale).roundToInt().coerceAtLeast(200)
-                    }
-                    else -> {
-                        // Auto-match orientation to image aspect ratio
-                        val landscape = compressedBitmap.width > compressedBitmap.height
-                        pageWidth = if (landscape) pageSize.heightPt else pageSize.widthPt
-                        pageHeight = if (landscape) pageSize.widthPt else pageSize.heightPt
-                    }
-                }
-
-                val pageInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, index + 1).create()
-                val page = pdfDocument.startPage(pageInfo)
-                val canvas = page.canvas
-                canvas.drawColor(Color.WHITE)
-
-                val margin = if (pageSize == PageSizeOption.AUTO) 0f else 16f
-                val availW = pageWidth - margin * 2f
-                val availH = pageHeight - margin * 2f
-                val scale = min(availW / compressedBitmap.width, availH / compressedBitmap.height)
-                val drawW = compressedBitmap.width * scale
-                val drawH = compressedBitmap.height * scale
-                val left = (pageWidth - drawW) / 2f
-                val top = (pageHeight - drawH) / 2f
-
-                canvas.drawBitmap(compressedBitmap, null, RectF(left, top, left + drawW, top + drawH), paint)
-                pdfDocument.finishPage(page)
-                compressedBitmap.recycle()
-            }
-
-            outputPdfFile.parentFile?.mkdirs()
-            FileOutputStream(outputPdfFile).use { fos ->
-                pdfDocument.writeTo(fos)
-                fos.flush()
-            }
-            outputPdfFile.exists() && outputPdfFile.length() > 0L
-        } catch (e: Exception) {
-            android.util.Log.e("PdfEngine", "Failed to generate PDF: ${e.message}", e)
-            false
-        } finally {
-            pdfDocument.close()
-        }
+        quality: PdfQuality = PdfQuality.HIGH,
+        maxSizeBytes: Long = PdfExportSizePreset.DEFAULT_MAX_PDF_EXPORT_BYTES
+    ): Boolean {
+        val result = generateSizeControlledPdfFromImages(
+            imagePaths = imagePaths,
+            outputPdfFile = outputPdfFile,
+            pageSize = pageSize,
+            quality = quality,
+            maxSizeBytes = maxSizeBytes
+        )
+        return result is PdfSizeEnforcementResult.WithinLimit ||
+            (result is PdfSizeEnforcementResult.ExceedsLimit && outputPdfFile.exists() && outputPdfFile.length() > 0L)
     }
 
     private fun recompressForPdf(bitmap: Bitmap, jpegQuality: Int): Bitmap {
@@ -133,8 +110,11 @@ class PdfEngine(
                     renderer.pageCount
                 }
             }
-        } catch (_: Exception) {
-            0
+        } catch (_: Throwable) {
+            runCatching {
+                PdfManagementEngine.ensurePdfBoxInitialized(context)
+                PDDocument.load(pdfFile, MemoryUsageSetting.setupTempFileOnly()).use { it.numberOfPages }
+            }.getOrDefault(0)
         }
     }
 
@@ -160,8 +140,16 @@ class PdfEngine(
                         }
                     }
                 }
-            } catch (_: Exception) {
-                null
+            } catch (_: Throwable) {
+                runCatching {
+                    PdfManagementEngine.ensurePdfBoxInitialized(context)
+                    PDDocument.load(pdfFile, MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+                        if (pageIndex !in 0 until doc.numberOfPages) return@use null
+                        val box = doc.getPage(pageIndex).cropBox ?: doc.getPage(pageIndex).mediaBox
+                        val dpi = ((targetWidth.toFloat() / box.width.coerceAtLeast(72f)) * 72f).coerceIn(48f, 180f)
+                        PdfBoxRenderer(doc).renderImageWithDPI(pageIndex, dpi, ImageType.RGB)
+                    }
+                }.getOrNull()
             }
         }
 

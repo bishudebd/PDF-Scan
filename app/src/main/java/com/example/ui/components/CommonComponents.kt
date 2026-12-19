@@ -21,15 +21,21 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckBox
+import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DriveFileMove
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
+import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -90,7 +96,13 @@ fun DocumentListCard(
     onRename: () -> Unit,
     onMoveToFolder: () -> Unit,
     onDelete: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onCopy: (() -> Unit)? = null,
+    onEditPdfPages: (() -> Unit)? = null,
+    onToggleFavorite: (() -> Unit)? = null,
+    selectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    onToggleSelect: (() -> Unit)? = null
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     var showPrivacyShareConfirm by remember { mutableStateOf(false) }
@@ -105,10 +117,17 @@ fun DocumentListCard(
         modifier = modifier
             .fillMaxWidth()
             .testTag("document_card_${document.id}")
-            .clickable(onClick = onClick),
+            .clickable {
+                if (selectionMode && onToggleSelect != null) onToggleSelect() else onClick()
+            },
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        colors = CardDefaults.cardColors(
+            containerColor = if (isSelected) CobaltBlueSoft.copy(alpha = 0.5f) else MaterialTheme.colorScheme.surface
+        ),
+        border = BorderStroke(
+            width = if (isSelected) 2.dp else 1.dp,
+            color = if (isSelected) CobaltBlue else MaterialTheme.colorScheme.outline
+        ),
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
     ) {
         Row(
@@ -117,6 +136,19 @@ fun DocumentListCard(
                 .padding(12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            if (selectionMode && onToggleSelect != null) {
+                IconButton(
+                    onClick = onToggleSelect,
+                    modifier = Modifier.testTag("select_doc_${document.id}")
+                ) {
+                    Icon(
+                        imageVector = if (isSelected) Icons.Filled.CheckBox else Icons.Filled.CheckBoxOutlineBlank,
+                        contentDescription = if (isSelected) "Selected" else "Not selected",
+                        tint = if (isSelected) CobaltBlue else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
             // Crisp paper thumbnail
             Box(
                 modifier = Modifier
@@ -169,8 +201,17 @@ fun DocumentListCard(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
+                    if (document.isFavorite) {
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Icon(
+                            imageVector = Icons.Filled.Star,
+                            contentDescription = "Favourite document",
+                            tint = Color(0xFFF59E0B),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                     if (document.isSigned) {
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
                         Icon(
                             imageVector = Icons.Filled.Verified,
                             contentDescription = "Signed document",
@@ -195,66 +236,104 @@ fun DocumentListCard(
                 }
             }
 
-            IconButton(
-                onClick = triggerShare,
-                modifier = Modifier.testTag("share_doc_${document.id}")
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Share,
-                    contentDescription = "Share ${document.title}",
-                    tint = CobaltBlue
-                )
-            }
-
-            Box {
+            if (!selectionMode) {
                 IconButton(
-                    onClick = { menuExpanded = true },
-                    modifier = Modifier.testTag("more_doc_${document.id}")
+                    onClick = triggerShare,
+                    modifier = Modifier.testTag("share_doc_${document.id}")
                 ) {
                     Icon(
-                        imageVector = Icons.Filled.MoreVert,
-                        contentDescription = "More options for ${document.title}",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        imageVector = Icons.Filled.Share,
+                        contentDescription = "Share ${document.title}",
+                        tint = CobaltBlue
                     )
                 }
-                DropdownMenu(
-                    expanded = menuExpanded,
-                    onDismissRequest = { menuExpanded = false }
-                ) {
-                    DropdownMenuItem(
-                        text = { Text("Rename") },
-                        leadingIcon = { Icon(Icons.Filled.DriveFileRenameOutline, null) },
-                        onClick = {
-                            menuExpanded = false
-                            onRename()
+
+                Box {
+                    IconButton(
+                        onClick = { menuExpanded = true },
+                        modifier = Modifier.testTag("more_doc_${document.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.MoreVert,
+                            contentDescription = "More options for ${document.title}",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false }
+                    ) {
+                        if (onEditPdfPages != null) {
+                            DropdownMenuItem(
+                                text = { Text("Edit PDF Pages") },
+                                leadingIcon = { Icon(Icons.Filled.EditNote, null, tint = CobaltBlue) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onEditPdfPages()
+                                }
+                            )
                         }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Move to Folder") },
-                        leadingIcon = { Icon(Icons.Filled.DriveFileMove, null) },
-                        onClick = {
-                            menuExpanded = false
-                            onMoveToFolder()
+                        if (onToggleFavorite != null) {
+                            DropdownMenuItem(
+                                text = { Text(if (document.isFavorite) "Remove Favourite" else "Add to Favourites") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = if (document.isFavorite) Icons.Filled.Star else Icons.Filled.StarBorder,
+                                        contentDescription = null,
+                                        tint = Color(0xFFF59E0B)
+                                    )
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    onToggleFavorite()
+                                }
+                            )
                         }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Share PDF") },
-                        leadingIcon = { Icon(Icons.Filled.Share, null) },
-                        onClick = {
-                            menuExpanded = false
-                            triggerShare()
+                        DropdownMenuItem(
+                            text = { Text("Rename") },
+                            leadingIcon = { Icon(Icons.Filled.DriveFileRenameOutline, null) },
+                            onClick = {
+                                menuExpanded = false
+                                onRename()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Move to Folder") },
+                            leadingIcon = { Icon(Icons.Filled.DriveFileMove, null) },
+                            onClick = {
+                                menuExpanded = false
+                                onMoveToFolder()
+                            }
+                        )
+                        if (onCopy != null) {
+                            DropdownMenuItem(
+                                text = { Text("Make a Copy") },
+                                leadingIcon = { Icon(Icons.Filled.ContentCopy, null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onCopy()
+                                }
+                            )
                         }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
-                        leadingIcon = {
-                            Icon(Icons.Filled.DeleteOutline, null, tint = MaterialTheme.colorScheme.error)
-                        },
-                        onClick = {
-                            menuExpanded = false
-                            onDelete()
-                        }
-                    )
+                        DropdownMenuItem(
+                            text = { Text("Share PDF") },
+                            leadingIcon = { Icon(Icons.Filled.Share, null) },
+                            onClick = {
+                                menuExpanded = false
+                                triggerShare()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
+                            leadingIcon = {
+                                Icon(Icons.Filled.DeleteOutline, null, tint = MaterialTheme.colorScheme.error)
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onDelete()
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -281,7 +360,13 @@ fun DocumentGridCard(
     onRename: () -> Unit,
     onMoveToFolder: () -> Unit,
     onDelete: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onCopy: (() -> Unit)? = null,
+    onEditPdfPages: (() -> Unit)? = null,
+    onToggleFavorite: (() -> Unit)? = null,
+    selectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    onToggleSelect: (() -> Unit)? = null
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
 
@@ -289,10 +374,17 @@ fun DocumentGridCard(
         modifier = modifier
             .fillMaxWidth()
             .testTag("document_grid_card_${document.id}")
-            .clickable(onClick = onClick),
+            .clickable {
+                if (selectionMode && onToggleSelect != null) onToggleSelect() else onClick()
+            },
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        colors = CardDefaults.cardColors(
+            containerColor = if (isSelected) CobaltBlueSoft.copy(alpha = 0.5f) else MaterialTheme.colorScheme.surface
+        ),
+        border = BorderStroke(
+            width = if (isSelected) 2.dp else 1.dp,
+            color = if (isSelected) CobaltBlue else MaterialTheme.colorScheme.outline
+        ),
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
     ) {
         Column {
@@ -317,6 +409,26 @@ fun DocumentGridCard(
                         contentDescription = null,
                         tint = CobaltBlue,
                         modifier = Modifier.size(40.dp)
+                    )
+                }
+                if (selectionMode) {
+                    Icon(
+                        imageVector = if (isSelected) Icons.Filled.CheckBox else Icons.Filled.CheckBoxOutlineBlank,
+                        contentDescription = if (isSelected) "Selected" else "Not selected",
+                        tint = if (isSelected) CobaltBlue else Color.White,
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(8.dp)
+                    )
+                } else if (document.isFavorite) {
+                    Icon(
+                        imageVector = Icons.Filled.Star,
+                        contentDescription = "Favourite",
+                        tint = Color(0xFFF59E0B),
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(8.dp)
+                            .size(20.dp)
                     )
                 }
                 Surface(
@@ -356,21 +468,35 @@ fun DocumentGridCard(
                         maxLines = 1
                     )
                 }
-                Box {
-                    IconButton(onClick = { menuExpanded = true }) {
-                        Icon(Icons.Filled.MoreVert, contentDescription = "Options")
-                    }
-                    DropdownMenu(
-                        expanded = menuExpanded,
-                        onDismissRequest = { menuExpanded = false }
-                    ) {
-                        DropdownMenuItem(text = { Text("Share") }, onClick = { menuExpanded = false; onShare() })
-                        DropdownMenuItem(text = { Text("Rename") }, onClick = { menuExpanded = false; onRename() })
-                        DropdownMenuItem(text = { Text("Move to Folder") }, onClick = { menuExpanded = false; onMoveToFolder() })
-                        DropdownMenuItem(
-                            text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
-                            onClick = { menuExpanded = false; onDelete() }
-                        )
+                if (!selectionMode) {
+                    Box {
+                        IconButton(onClick = { menuExpanded = true }) {
+                            Icon(Icons.Filled.MoreVert, contentDescription = "Options")
+                        }
+                        DropdownMenu(
+                            expanded = menuExpanded,
+                            onDismissRequest = { menuExpanded = false }
+                        ) {
+                            if (onEditPdfPages != null) {
+                                DropdownMenuItem(text = { Text("Edit PDF Pages") }, onClick = { menuExpanded = false; onEditPdfPages() })
+                            }
+                            if (onToggleFavorite != null) {
+                                DropdownMenuItem(
+                                    text = { Text(if (document.isFavorite) "Remove Favourite" else "Favourite") },
+                                    onClick = { menuExpanded = false; onToggleFavorite() }
+                                )
+                            }
+                            DropdownMenuItem(text = { Text("Share") }, onClick = { menuExpanded = false; onShare() })
+                            DropdownMenuItem(text = { Text("Rename") }, onClick = { menuExpanded = false; onRename() })
+                            DropdownMenuItem(text = { Text("Move to Folder") }, onClick = { menuExpanded = false; onMoveToFolder() })
+                            if (onCopy != null) {
+                                DropdownMenuItem(text = { Text("Make a Copy") }, onClick = { menuExpanded = false; onCopy() })
+                            }
+                            DropdownMenuItem(
+                                text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
+                                onClick = { menuExpanded = false; onDelete() }
+                            )
+                        }
                     }
                 }
             }

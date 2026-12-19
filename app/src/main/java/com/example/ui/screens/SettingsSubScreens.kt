@@ -11,14 +11,17 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -76,7 +79,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.config.AppAboutConfig
 import com.example.config.AppAboutInfo
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import com.example.data.model.PageSizeOption
+import com.example.data.model.PdfExportSizePreset
 import com.example.data.model.PdfQuality
 import com.example.data.model.ScanFilter
 import com.example.engine.FileShareHelper
@@ -121,7 +129,7 @@ fun AppSettingsScreen(
                 .testTag("app_settings_screen"),
             snackbarHost = { SnackbarHost(snackbarHostState) },
             containerColor = Color.Transparent,
-            contentWindowInsets = WindowInsets.statusBars,
+            contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
             topBar = {
                 SubSettingsTopBar(
                     title = stringResource(R.string.settings_item_app_settings),
@@ -133,7 +141,8 @@ fun AppSettingsScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
-                    .navigationBarsPadding(),
+                    .navigationBarsPadding()
+                    .imePadding(),
                 contentAlignment = Alignment.TopCenter
             ) {
                 LazyColumn(
@@ -241,6 +250,72 @@ fun AppSettingsScreen(
                                         }
                                     }
                                 }
+
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    var customMbInput by remember(settings.maxPdfExportSizeBytes) {
+                                        mutableStateOf(
+                                            String.format(
+                                                Locale.US,
+                                                "%.1f",
+                                                settings.effectiveMaxPdfBytes.toDouble() / (1024.0 * 1024.0)
+                                            )
+                                        )
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text("Max PDF Export Size", style = MaterialTheme.typography.titleSmall)
+                                        Text(
+                                            text = FileShareHelper.formatFileSize(settings.effectiveMaxPdfBytes),
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = CobaltBlue
+                                        )
+                                    }
+                                    Text(
+                                        text = "Enforced strictly on every generated, edited, merged, or split PDF (default 5 MB).",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        items(PdfExportSizePreset.entries) { preset ->
+                                            FilterChip(
+                                                selected = settings.pdfExportSizePreset == preset,
+                                                onClick = { viewModel.setPdfExportSizePreset(preset) },
+                                                label = { Text(preset.label) },
+                                                modifier = Modifier.testTag("setting_size_preset_${preset.name.lowercase()}")
+                                            )
+                                        }
+                                    }
+                                    if (settings.pdfExportSizePreset == PdfExportSizePreset.CUSTOM) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            OutlinedTextField(
+                                                value = customMbInput,
+                                                onValueChange = { customMbInput = it },
+                                                label = { Text("Custom Max Size (MB)") },
+                                                singleLine = true,
+                                                shape = RoundedCornerShape(12.dp),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .testTag("setting_custom_max_mb_input")
+                                            )
+                                            TextButton(
+                                                onClick = {
+                                                    customMbInput.toDoubleOrNull()?.let { viewModel.setCustomMaxPdfExportMb(it) }
+                                                },
+                                                modifier = Modifier.testTag("setting_custom_max_mb_apply")
+                                            ) {
+                                                Text("Apply")
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -320,7 +395,7 @@ fun AppearanceSettingsScreen(
                 .fillMaxSize()
                 .testTag("appearance_settings_screen"),
             containerColor = Color.Transparent,
-            contentWindowInsets = WindowInsets.statusBars,
+            contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
             topBar = {
                 SubSettingsTopBar(
                     title = stringResource(R.string.settings_item_appearance),
@@ -487,7 +562,7 @@ fun BackupRestoreScreen(
                 .testTag("backup_restore_screen"),
             snackbarHost = { SnackbarHost(snackbarHostState) },
             containerColor = Color.Transparent,
-            contentWindowInsets = WindowInsets.statusBars,
+            contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
             topBar = {
                 SubSettingsTopBar(
                     title = stringResource(R.string.settings_item_backup_restore),
@@ -650,7 +725,7 @@ fun PrivacyPolicyScreen(
                 .testTag("privacy_policy_screen"),
             snackbarHost = { SnackbarHost(snackbarHostState) },
             containerColor = Color.Transparent,
-            contentWindowInsets = WindowInsets.statusBars,
+            contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
             topBar = {
                 SubSettingsTopBar(
                     title = stringResource(R.string.settings_item_privacy_policy),

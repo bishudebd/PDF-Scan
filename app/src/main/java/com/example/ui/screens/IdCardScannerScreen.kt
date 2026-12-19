@@ -25,15 +25,20 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -689,6 +694,7 @@ private fun IdCardCameraCaptureView(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
+                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
@@ -696,7 +702,7 @@ private fun IdCardCameraCaptureView(
             IconButton(
                 onClick = onClose,
                 modifier = Modifier
-                    .size(44.dp)
+                    .size(48.dp)
                     .background(Color.Black.copy(alpha = 0.55f), CircleShape)
             ) {
                 Icon(Icons.Filled.Close, contentDescription = "Close camera", tint = Color.White)
@@ -723,7 +729,7 @@ private fun IdCardCameraCaptureView(
                     }
                 },
                 modifier = Modifier
-                    .size(44.dp)
+                    .size(48.dp)
                     .background(Color.Black.copy(alpha = 0.55f), CircleShape)
             ) {
                 Icon(
@@ -744,6 +750,7 @@ private fun IdCardCameraCaptureView(
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
+                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
                 .padding(horizontal = 28.dp, vertical = 24.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically

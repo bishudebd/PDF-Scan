@@ -9,13 +9,18 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -34,6 +39,7 @@ import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.TextSnippet
+import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -97,6 +103,7 @@ fun HomeDashboardScreen(
     totalDocCount: Int,
     folders: List<FolderEntity>,
     onScanDocument: () -> Unit,
+    onImportPdf: () -> Unit,
     onImportImages: () -> Unit,
     onImageToPdf: () -> Unit,
     onPdfToImages: () -> Unit,
@@ -110,6 +117,9 @@ fun HomeDashboardScreen(
     onViewAllDocuments: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenDocument: (Long) -> Unit,
+    onEditPdfPages: (Long) -> Unit = {},
+    onToggleFavorite: (Long) -> Unit = {},
+    onCopyDocument: (Long) -> Unit = {},
     onRenameDocument: (Long, String) -> Unit,
     onMoveDocument: (Long, Long?) -> Unit,
     onDeleteDocument: (Long) -> Unit
@@ -120,16 +130,17 @@ fun HomeDashboardScreen(
     var deletingDoc by remember { mutableStateOf<ScannedDocumentEntity?>(null) }
 
     val quickTools = remember(
-        onScanDocument, onImportImages, onImageToPdf, onPdfToImages,
+        onScanDocument, onImportPdf, onImportImages, onImageToPdf, onPdfToImages,
         onMergePdf, onSplitPdf, onCompressPdf, onSignPdf, onOcrScanner, onIdCardScanner
     ) {
         listOf(
             QuickToolTile("scan_doc", "Scan Document", Icons.Filled.DocumentScanner, AccentCobalt, onScanDocument),
+            QuickToolTile("import_pdf", "Import PDF", Icons.Filled.UploadFile, AccentIndigo, onImportPdf),
             QuickToolTile("import_images", "Import Images", Icons.Filled.PhotoLibrary, AccentTeal, onImportImages),
-            QuickToolTile("image_to_pdf", "Image to PDF", Icons.Filled.PictureAsPdf, AccentIndigo, onImageToPdf),
+            QuickToolTile("image_to_pdf", "Image to PDF", Icons.Filled.PictureAsPdf, AccentCobalt, onImageToPdf),
             QuickToolTile("pdf_to_images", "PDF to Images", Icons.Filled.Collections, AccentRose, onPdfToImages),
-            QuickToolTile("merge_pdf", "Merge PDF", Icons.Filled.CallMerge, AccentCobalt, onMergePdf),
             QuickToolTile("split_pdf", "Split PDF", Icons.Filled.CallSplit, AccentAmber, onSplitPdf),
+            QuickToolTile("merge_pdf", "Merge PDF", Icons.Filled.CallMerge, AccentIndigo, onMergePdf),
             QuickToolTile("compress_pdf", "Compress PDF", Icons.Filled.Compress, AccentEmerald, onCompressPdf),
             QuickToolTile("sign_pdf", "Sign PDF", Icons.Filled.Draw, AccentViolet, onSignPdf),
             QuickToolTile("ocr_scanner", "OCR Scanner", Icons.Filled.TextSnippet, AccentIndigo, onOcrScanner),
@@ -142,6 +153,7 @@ fun HomeDashboardScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
             .statusBarsPadding()
+            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
             .testTag("home_dashboard_screen"),
         contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 96.dp),
         verticalArrangement = Arrangement.spacedBy(18.dp)
@@ -352,9 +364,9 @@ fun HomeDashboardScreen(
                     color = MaterialTheme.colorScheme.onBackground
                 )
 
-                // Clean 2x5 (5 rows of 2? No, 2 rows of 4 + 2? Better: 3+3+4? Let's do clean 2 rows of 5 -> tight on small screens; 2 columns or 3 columns -> 3+3+4 or 5x2 grid of compact pill cards! Even better: 2 rows of 5 horizontal or 3x3 + 1? Actually 2 columns x 5 rows? Too tall! 3 columns? 10 items = 3,3,3,1. What about 2 rows of 4 = 8 tools, since Scan Document & Import Images are already Hero buttons — wait, let's show ALL 10 in a crisp 2-column compact row OR 2x5? Wait: 2 rows of 4 + 2 featured = 10! Look how clean 2 featured cards (ID Card Scanner + OCR Text Scanner) + 2 rows of 4 tool tiles (Scan Document, Import Images, Image to PDF, PDF to Images, Merge PDF, Split PDF, Compress PDF, Sign PDF) looks!)
-                val primaryGrid = quickTools.take(8)
-                primaryGrid.chunked(4).forEach { rowTools ->
+                // 3x3 primary tool grid (9 core tools) + 2 smart scanner feature cards
+                val primaryGrid = quickTools.take(9)
+                primaryGrid.chunked(3).forEach { rowTools ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -373,7 +385,7 @@ fun HomeDashboardScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    quickTools.drop(8).forEach { tile ->
+                    quickTools.drop(9).forEach { tile ->
                         SmartBannerToolCard(
                             tile = tile,
                             subtitle = if (tile.id == "ocr_scanner") "Extract text via ML Kit" else "Front & back on 1 page",
@@ -430,7 +442,10 @@ fun HomeDashboardScreen(
                     onShare = { FileShareHelper.sharePdf(context, File(doc.pdfPath), doc.title) },
                     onRename = { renamingDoc = doc },
                     onMoveToFolder = { movingDoc = doc },
-                    onDelete = { deletingDoc = doc }
+                    onDelete = { deletingDoc = doc },
+                    onCopy = { onCopyDocument(doc.id) },
+                    onEditPdfPages = { onEditPdfPages(doc.id) },
+                    onToggleFavorite = { onToggleFavorite(doc.id) }
                 )
             }
         }

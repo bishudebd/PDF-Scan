@@ -14,10 +14,13 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -68,15 +71,15 @@ fun SplashScreen(
     )
 
     LaunchedEffect(Unit) {
-        scale.animateTo(1f, animationSpec = tween(550, easing = FastOutSlowInEasing))
+        scale.animateTo(1f, animationSpec = tween(360, easing = FastOutSlowInEasing))
     }
     LaunchedEffect(Unit) {
-        alpha.animateTo(1f, animationSpec = tween(500))
+        alpha.animateTo(1f, animationSpec = tween(320))
     }
 
     LaunchedEffect(onboardingCompleted) {
         if (onboardingCompleted != null) {
-            delay(1300)
+            delay(550)
             onFinished(onboardingCompleted)
         }
     }
@@ -96,6 +99,9 @@ fun SplashScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
             modifier = Modifier
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .displayCutoutPadding()
                 .padding(32.dp)
                 .scale(scale.value)
                 .alpha(alpha.value)
@@ -170,7 +176,9 @@ fun SplashScreen(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = 42.dp)
+                .navigationBarsPadding()
+                .displayCutoutPadding()
+                .padding(bottom = 24.dp, start = 16.dp, end = 16.dp)
                 .alpha(alpha.value)
         )
     }

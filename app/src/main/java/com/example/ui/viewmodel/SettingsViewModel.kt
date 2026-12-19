@@ -8,6 +8,7 @@ import com.example.AppContainer
 import com.example.data.local.PreferencesManager
 import com.example.data.local.UserSettings
 import com.example.data.model.PageSizeOption
+import com.example.data.model.PdfExportSizePreset
 import com.example.data.model.PdfQuality
 import com.example.data.model.ScanFilter
 import com.example.data.repository.DocumentRepository
@@ -71,6 +72,15 @@ class SettingsViewModel(
 
     fun setDarkTheme(enabled: Boolean) {
         viewModelScope.launch { preferencesManager.setDarkThemeEnabled(enabled) }
+    }
+
+    fun setPdfExportSizePreset(preset: PdfExportSizePreset) {
+        viewModelScope.launch { preferencesManager.setPdfExportSizePreset(preset) }
+    }
+
+    fun setCustomMaxPdfExportMb(megabytes: Double) {
+        val bytes = (megabytes.coerceIn(0.5, 100.0) * 1024.0 * 1024.0).toLong()
+        viewModelScope.launch { preferencesManager.setCustomMaxPdfExportSizeBytes(bytes) }
     }
 
     fun clearScanCache() {

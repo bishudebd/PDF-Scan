@@ -11,19 +11,24 @@ import com.example.data.local.PreferencesManager
 import com.example.data.local.ScannedDocumentEntity
 import com.example.data.model.ExportImageFormat
 import com.example.data.model.PageSizeOption
+import com.example.data.model.PdfExportSizePreset
 import com.example.data.model.PdfQuality
+import com.example.data.model.PdfSplitMode
 import com.example.data.repository.DocumentRepository
 import com.example.engine.CompressResult
 import com.example.engine.FileShareHelper
 import com.example.engine.OcrLanguageOption
 import com.example.engine.OrganizedPageSpec
+import com.example.engine.PdfExportSizeEnforcer
 import com.example.engine.PdfHighlightSpec
 import com.example.engine.PdfInspectionResult
 import com.example.engine.PdfManagementEngine
 import com.example.engine.PdfOpResult
 import com.example.engine.PdfProgress
 import com.example.engine.PdfProtectionOptions
+import com.example.engine.PdfSizeEnforcementResult
 import com.example.engine.PdfSourceInput
+import com.example.engine.PdfSplitEngine
 import com.example.engine.PdfTextAnnotationSpec
 import com.example.engine.PrivacyGuard
 import com.example.engine.SafFolderStorage
@@ -70,6 +75,25 @@ data class PendingPasswordPrompt(
     val onUnlocked: (String) -> Unit
 )
 
+data class OversizedPdfPrompt(
+    val stagedFile: File,
+    val actualBytes: Long,
+    val limitBytes: Long,
+    val pageCount: Int,
+    val outputTitle: String,
+    val warningMessage: String,
+    val sourceDocIdForSplit: Long? = null
+)
+
+data class SplitBatchItemSummary(
+    val docId: Long?,
+    val file: File,
+    val title: String,
+    val pageCount: Int,
+    val actualBytes: Long,
+    val withinSizeLimit: Boolean
+)
+
 data class PdfToolsUiState(
     val activeTool: ActivePdfTool = ActivePdfTool.HUB,
     val isProcessing: Boolean = false,
@@ -79,6 +103,10 @@ data class PdfToolsUiState(
     val errorDialogTitle: String? = null,
     val errorDialogMessage: String? = null,
     val pendingPasswordPrompt: PendingPasswordPrompt? = null,
+    val oversizedPrompt: OversizedPdfPrompt? = null,
+    // Export size control (strict 5 MB default)
+    val exportSizePreset: PdfExportSizePreset = PdfExportSizePreset.BALANCED,
+    val maxExportSizeBytes: Long = PdfExportSizePreset.DEFAULT_MAX_PDF_EXPORT_BYTES,
     // User-selected SAF output folder
     val outputFolderUri: String = "",
     val outputFolderLabel: String = "",
@@ -97,6 +125,12 @@ data class PdfToolsUiState(
     val splitPageThumbnails: List<String> = emptyList(),
     val selectedSplitPageIndices: Set<Int> = emptySet(),
     val splitOutputTitle: String = FileShareHelper.generateDefaultDocTitle("Split"),
+    val splitMode: PdfSplitMode = PdfSplitMode.EXTRACT_EVERY_PAGE,
+    val splitSelectedAsIndividual: Boolean = true,
+    val splitEveryNValue: Int = 1,
+    val splitCustomRangeText: String = "1-2",
+    val splitCustomAsSeparate: Boolean = true,
+    val splitBatchOutputs: List<SplitBatchItemSummary> = emptyList(),
     // 4. Compress
     val selectedCompressDocId: Long? = null,
     val compressQuality: PdfQuality = PdfQuality.MEDIUM,
@@ -162,7 +196,9 @@ class PdfToolsViewModel(
     private val repository: DocumentRepository,
     private val preferencesManager: PreferencesManager,
     private val pdfManagementEngine: PdfManagementEngine,
-    private val safFolderStorage: SafFolderStorage
+    private val safFolderStorage: SafFolderStorage,
+    private val pdfSplitEngine: PdfSplitEngine,
+    private val pdfExportSizeEnforcer: PdfExportSizeEnforcer
 ) : ViewModel() {
 
     val allDocuments: StateFlow<List<ScannedDocumentEntity>> =
@@ -184,7 +220,9 @@ class PdfToolsViewModel(
                             settings.savedSignaturePath
                         } else state.signaturePreviewPath,
                         outputFolderUri = settings.outputFolderUri,
-                        outputFolderLabel = settings.outputFolderLabel
+                        outputFolderLabel = settings.outputFolderLabel,
+                        exportSizePreset = settings.pdfExportSizePreset,
+                        maxExportSizeBytes = settings.effectiveMaxPdfBytes
                     )
                 }
             }
@@ -198,7 +236,9 @@ class PdfToolsViewModel(
                 statusMessage = null,
                 lastCompressResult = null,
                 lastProtectedPdfFile = null,
-                exportedImageFiles = emptyList()
+                exportedImageFiles = emptyList(),
+                splitBatchOutputs = emptyList(),
+                oversizedPrompt = null
             )
         }
         if (preselectDocId != null) {
@@ -227,6 +267,101 @@ class PdfToolsViewModel(
 
     fun dismissPasswordPrompt() {
         _uiState.update { it.copy(pendingPasswordPrompt = null) }
+    }
+
+    fun dismissOversizedPrompt() {
+        _uiState.value.oversizedPrompt?.stagedFile?.delete()
+        _uiState.update { it.copy(oversizedPrompt = null) }
+    }
+
+    fun setExportSizePreset(preset: PdfExportSizePreset) {
+        val targetBytes = if (preset == PdfExportSizePreset.CUSTOM) {
+            _uiState.value.maxExportSizeBytes
+        } else {
+            preset.defaultLimitBytes
+        }
+        _uiState.update { it.copy(exportSizePreset = preset, maxExportSizeBytes = targetBytes) }
+        viewModelScope.launch { preferencesManager.setPdfExportSizePreset(preset) }
+    }
+
+    fun setCustomMaxExportMb(megabytes: Double) {
+        val clampedBytes = (megabytes.coerceIn(0.5, 100.0) * 1024.0 * 1024.0).toLong()
+        _uiState.update {
+            it.copy(
+                exportSizePreset = PdfExportSizePreset.CUSTOM,
+                maxExportSizeBytes = clampedBytes
+            )
+        }
+        viewModelScope.launch { preferencesManager.setCustomMaxPdfExportSizeBytes(clampedBytes) }
+    }
+
+    fun compressFurtherOversizedPdf(onCreated: (Long) -> Unit) {
+        val prompt = _uiState.value.oversizedPrompt ?: return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isProcessing = true,
+                    processingLabel = "Applying deeper compression to reach ${FileShareHelper.formatFileSize(prompt.limitBytes)}…",
+                    processingProgress = 0.25f
+                )
+            }
+            val dest = buildTempOutputPdf("${prompt.outputTitle}_Compressed")
+            prompt.stagedFile.copyTo(dest, overwrite = true)
+            val res = pdfExportSizeEnforcer.compressFurtherExplicitly(
+                pdfFile = dest,
+                maxSizeBytes = prompt.limitBytes,
+                onProgress = ::updateProgress
+            )
+            when (res) {
+                is PdfSizeEnforcementResult.WithinLimit -> {
+                    val docId = repository.registerGeneratedPdfAsDocument(
+                        generatedPdfFile = res.file,
+                        title = prompt.outputTitle,
+                        pageCount = res.pageCount
+                    )
+                    val persistedFile = docId?.let { repository.getDocumentEntity(it)?.pdfPath?.let(::File) } ?: res.file
+                    val folderNote = mirrorToUserFolderIfSet(listOf(persistedFile), "application/pdf")
+                    prompt.stagedFile.delete()
+                    dest.delete()
+                    _uiState.update {
+                        it.copy(
+                            isProcessing = false,
+                            processingProgress = null,
+                            oversizedPrompt = null,
+                            lastGeneratedPdfFile = persistedFile,
+                            lastGeneratedDocId = docId,
+                            statusMessage = "Saved within limit (${FileShareHelper.formatFileSize(res.actualBytes)})$folderNote"
+                        )
+                    }
+                    if (docId != null) onCreated(docId)
+                }
+                is PdfSizeEnforcementResult.ExceedsLimit -> {
+                    prompt.stagedFile.delete()
+                    _uiState.update {
+                        it.copy(
+                            isProcessing = false,
+                            processingProgress = null,
+                            oversizedPrompt = prompt.copy(
+                                stagedFile = res.file,
+                                actualBytes = res.actualBytes,
+                                warningMessage = res.warningMessage
+                            )
+                        )
+                    }
+                }
+                is PdfSizeEnforcementResult.Failed -> {
+                    dest.delete()
+                    _uiState.update {
+                        it.copy(
+                            isProcessing = false,
+                            processingProgress = null,
+                            errorDialogTitle = "Compression Failed",
+                            errorDialogMessage = res.message
+                        )
+                    }
+                }
+            }
+        }
     }
 
     fun submitPasswordForPrompt(password: String) {
@@ -337,6 +472,8 @@ class PdfToolsViewModel(
     private fun handlePdfOpFailure(
         result: PdfOpResult<*>,
         sourceFile: File,
+        outputTitle: String = sourceFile.nameWithoutExtension,
+        sourceDocIdForSplit: Long? = null,
         retryAction: (String) -> Unit
     ) {
         when (result) {
@@ -374,6 +511,23 @@ class PdfToolsViewModel(
                         processingProgress = null,
                         errorDialogTitle = "Invalid or Corrupted PDF",
                         errorDialogMessage = result.message
+                    )
+                }
+            }
+            is PdfOpResult.SizeLimitExceeded -> {
+                _uiState.update {
+                    it.copy(
+                        isProcessing = false,
+                        processingProgress = null,
+                        oversizedPrompt = OversizedPdfPrompt(
+                            stagedFile = result.file,
+                            actualBytes = result.actualBytes,
+                            limitBytes = result.limitBytes,
+                            pageCount = result.pageCount,
+                            outputTitle = outputTitle,
+                            warningMessage = result.warningMessage,
+                            sourceDocIdForSplit = sourceDocIdForSplit
+                        )
                     )
                 }
             }
@@ -460,6 +614,7 @@ class PdfToolsViewModel(
                     outputPdf = tempOut,
                     pageSize = state.imageToPdfPageSize,
                     quality = state.imageToPdfQuality,
+                    maxSizeBytes = state.maxExportSizeBytes,
                     onProgress = ::updateProgress
                 )
             ) {
@@ -481,12 +636,14 @@ class PdfToolsViewModel(
                             imageToPdfTitle = FileShareHelper.generateDefaultDocTitle("Images"),
                             lastGeneratedPdfFile = persistedFile,
                             lastGeneratedDocId = docId,
-                            statusMessage = if (docId != null) "PDF created (${state.imageToPdfFiles.size} pages)$folderNote" else "Failed to save PDF"
+                            statusMessage = if (docId != null) {
+                                "PDF created (${state.imageToPdfFiles.size} pages · ${FileShareHelper.formatFileSize(persistedFile.length())})$folderNote"
+                            } else "Failed to save PDF"
                         )
                     }
                     if (docId != null) onCreated(docId)
                 }
-                else -> handlePdfOpFailure(res, tempOut) {}
+                else -> handlePdfOpFailure(res, tempOut, outputTitle = safeTitle) {}
             }
         }
     }
@@ -535,7 +692,14 @@ class PdfToolsViewModel(
             }
             val safeTitle = _uiState.value.mergeOutputTitle.trim().ifBlank { FileShareHelper.generateDefaultDocTitle("Merged") }
             val tempOut = buildTempOutputPdf(safeTitle)
-            when (val res = pdfManagementEngine.mergePdfs(sources, tempOut, ::updateProgress)) {
+            when (
+                val res = pdfManagementEngine.mergePdfs(
+                    sources = sources,
+                    outputPdf = tempOut,
+                    maxSizeBytes = _uiState.value.maxExportSizeBytes,
+                    onProgress = ::updateProgress
+                )
+            ) {
                 is PdfOpResult.Success -> {
                     val inspection = pdfManagementEngine.inspectPdf(res.data)
                     val totalPages = (inspection as? PdfInspectionResult.Valid)?.pageCount ?: sources.size
@@ -551,14 +715,18 @@ class PdfToolsViewModel(
                             mergeOutputTitle = FileShareHelper.generateDefaultDocTitle("Merged"),
                             lastGeneratedPdfFile = persistedFile,
                             lastGeneratedDocId = newId,
-                            statusMessage = if (newId != null) "Merged $totalPages pages$folderNote" else "Failed to save merged PDF"
+                            statusMessage = if (newId != null) {
+                                "Merged $totalPages pages (${FileShareHelper.formatFileSize(persistedFile.length())})$folderNote"
+                            } else "Failed to save merged PDF"
                         )
                     }
                     if (newId != null) onCreated(newId)
                 }
                 else -> {
                     val offending = (res as? PdfOpResult.PasswordRequired)?.filePath?.let(::File) ?: sources.first().file
-                    handlePdfOpFailure(res, offending) { executeMerge(onCreated) }
+                    handlePdfOpFailure(res, offending, outputTitle = safeTitle, sourceDocIdForSplit = ids.firstOrNull()) {
+                        executeMerge(onCreated)
+                    }
                 }
             }
         }
@@ -609,38 +777,200 @@ class PdfToolsViewModel(
         _uiState.update { it.copy(splitOutputTitle = title) }
     }
 
+    fun selectSplitMode(mode: PdfSplitMode) {
+        _uiState.update { it.copy(splitMode = mode, splitBatchOutputs = emptyList()) }
+    }
+
+    fun setSplitSelectedAsIndividual(asIndividual: Boolean) {
+        _uiState.update { it.copy(splitSelectedAsIndividual = asIndividual) }
+    }
+
+    fun setSplitEveryNValue(n: Int) {
+        _uiState.update { it.copy(splitEveryNValue = n.coerceAtLeast(1)) }
+    }
+
+    fun updateSplitCustomRangeText(text: String) {
+        _uiState.update { it.copy(splitCustomRangeText = text) }
+    }
+
+    fun setSplitCustomAsSeparate(asSeparate: Boolean) {
+        _uiState.update { it.copy(splitCustomAsSeparate = asSeparate) }
+    }
+
+    fun clearSplitSelection() {
+        _uiState.update { it.copy(selectedSplitPageIndices = emptySet()) }
+    }
+
     fun executeSplit(onCreated: (Long) -> Unit) {
-        val docId = _uiState.value.selectedSplitDocId ?: return
-        val pages = _uiState.value.selectedSplitPageIndices.sorted()
-        if (pages.isEmpty()) {
-            _uiState.update { it.copy(statusMessage = "Select at least one page to extract") }
-            return
-        }
+        val state = _uiState.value
+        val docId = state.selectedSplitDocId ?: return
         viewModelScope.launch {
             val doc = repository.getDocumentEntity(docId) ?: return@launch
             val srcFile = File(doc.pdfPath)
             val pass = unlockedPasswords[srcFile.absolutePath].orEmpty()
-            val safeTitle = _uiState.value.splitOutputTitle.trim().ifBlank { "${doc.title}_Split" }
-            val tempOut = buildTempOutputPdf(safeTitle)
-            _uiState.update { it.copy(isProcessing = true, processingLabel = "Splitting ${pages.size} page(s)…", processingProgress = 0f) }
-            when (val res = pdfManagementEngine.splitPdf(srcFile, pages, tempOut, pass, ::updateProgress)) {
+            val baseName = state.splitOutputTitle.trim()
+                .removeSuffix("_Split")
+                .ifBlank { doc.title }
+            val outDir = File(repository.scanCacheDir, "split_batch_${docId}_${System.currentTimeMillis()}").apply { mkdirs() }
+            val limitBytes = state.maxExportSizeBytes
+
+            _uiState.update {
+                it.copy(
+                    isProcessing = true,
+                    processingLabel = "Splitting PDF…",
+                    processingProgress = 0f,
+                    splitBatchOutputs = emptyList()
+                )
+            }
+
+            val batchResult = when (state.splitMode) {
+                PdfSplitMode.EXTRACT_EVERY_PAGE -> {
+                    pdfSplitEngine.extractEveryPageSeparately(
+                        sourceFile = srcFile,
+                        baseName = baseName,
+                        outputDir = outDir,
+                        maxSizeBytes = limitBytes,
+                        password = pass,
+                        onProgress = ::updateProgress
+                    )
+                }
+                PdfSplitMode.SELECTED_PAGES -> {
+                    val pages = state.selectedSplitPageIndices.sorted()
+                    if (pages.isEmpty()) {
+                        outDir.deleteRecursively()
+                        _uiState.update {
+                            it.copy(isProcessing = false, processingProgress = null, statusMessage = "Select at least one page to extract")
+                        }
+                        return@launch
+                    }
+                    pdfSplitEngine.extractSelectedPages(
+                        sourceFile = srcFile,
+                        selectedPageIndices = pages,
+                        asIndividualFiles = state.splitSelectedAsIndividual,
+                        baseName = if (state.splitSelectedAsIndividual) baseName else state.splitOutputTitle.trim().ifBlank { "${doc.title}_Selected" },
+                        outputDir = outDir,
+                        maxSizeBytes = limitBytes,
+                        password = pass,
+                        onProgress = ::updateProgress
+                    )
+                }
+                PdfSplitMode.SPLIT_EVERY_N -> {
+                    pdfSplitEngine.splitEveryNPages(
+                        sourceFile = srcFile,
+                        pagesPerChunk = state.splitEveryNValue,
+                        baseName = baseName,
+                        outputDir = outDir,
+                        maxSizeBytes = limitBytes,
+                        password = pass,
+                        onProgress = ::updateProgress
+                    )
+                }
+                PdfSplitMode.CUSTOM_RANGES -> {
+                    if (state.splitCustomRangeText.isBlank()) {
+                        outDir.deleteRecursively()
+                        _uiState.update {
+                            it.copy(isProcessing = false, processingProgress = null, statusMessage = "Enter a page range such as 1-3, 5, 7-10")
+                        }
+                        return@launch
+                    }
+                    pdfSplitEngine.splitByCustomRanges(
+                        sourceFile = srcFile,
+                        rangeExpression = state.splitCustomRangeText,
+                        asSeparateFiles = state.splitCustomAsSeparate,
+                        baseName = baseName,
+                        outputDir = outDir,
+                        maxSizeBytes = limitBytes,
+                        password = pass,
+                        onProgress = ::updateProgress
+                    )
+                }
+            }
+
+            when (batchResult) {
                 is PdfOpResult.Success -> {
-                    val newId = repository.registerGeneratedPdfAsDocument(res.data, safeTitle, pages.size)
-                    val persistedFile = newId?.let { repository.getDocumentEntity(it)?.pdfPath?.let(::File) } ?: res.data
-                    val folderNote = mirrorToUserFolderIfSet(listOf(persistedFile), "application/pdf")
-                    tempOut.delete()
+                    val outputs = batchResult.data.outputs
+                    val summaries = mutableListOf<SplitBatchItemSummary>()
+                    val persistedFiles = mutableListOf<File>()
+                    var firstOversized: OversizedPdfPrompt? = null
+
+                    outputs.forEach { item ->
+                        if (item.withinSizeLimit) {
+                            val newId = repository.registerGeneratedPdfAsDocument(
+                                generatedPdfFile = item.file,
+                                title = item.displayTitle,
+                                pageCount = item.pageCount
+                            )
+                            val persisted = newId?.let { repository.getDocumentEntity(it)?.pdfPath?.let(::File) } ?: item.file
+                            persistedFiles.add(persisted)
+                            summaries.add(
+                                SplitBatchItemSummary(
+                                    docId = newId,
+                                    file = persisted,
+                                    title = item.displayTitle,
+                                    pageCount = item.pageCount,
+                                    actualBytes = persisted.length(),
+                                    withinSizeLimit = true
+                                )
+                            )
+                            item.file.delete()
+                        } else {
+                            // Never silently claim success for an oversized split file
+                            summaries.add(
+                                SplitBatchItemSummary(
+                                    docId = null,
+                                    file = item.file,
+                                    title = item.displayTitle,
+                                    pageCount = item.pageCount,
+                                    actualBytes = item.actualBytes,
+                                    withinSizeLimit = false
+                                )
+                            )
+                            if (firstOversized == null) {
+                                firstOversized = OversizedPdfPrompt(
+                                    stagedFile = item.file,
+                                    actualBytes = item.actualBytes,
+                                    limitBytes = limitBytes,
+                                    pageCount = item.pageCount,
+                                    outputTitle = item.displayTitle,
+                                    warningMessage = item.warningMessage
+                                        ?: "\"${item.displayTitle}.pdf\" is ${FileShareHelper.formatFileSize(item.actualBytes)}, exceeding the ${FileShareHelper.formatFileSize(limitBytes)} limit.",
+                                    sourceDocIdForSplit = docId
+                                )
+                            }
+                        }
+                    }
+
+                    val folderNote = mirrorToUserFolderIfSet(persistedFiles, "application/pdf")
+                    if (firstOversized == null) {
+                        outDir.deleteRecursively()
+                    }
+                    val savedCount = summaries.count { it.withinSizeLimit }
+                    val oversizedCount = summaries.count { !it.withinSizeLimit }
                     _uiState.update {
                         it.copy(
                             isProcessing = false,
                             processingProgress = null,
-                            lastGeneratedPdfFile = persistedFile,
-                            lastGeneratedDocId = newId,
-                            statusMessage = if (newId != null) "Split PDF (${pages.size} pages) saved$folderNote" else "Split failed"
+                            splitBatchOutputs = summaries,
+                            lastGeneratedPdfFile = persistedFiles.lastOrNull(),
+                            lastGeneratedDocId = summaries.firstOrNull { s -> s.docId != null }?.docId,
+                            oversizedPrompt = firstOversized,
+                            statusMessage = when {
+                                oversizedCount > 0 -> "Saved $savedCount file(s); $oversizedCount exceeded ${FileShareHelper.formatFileSize(limitBytes)} limit"
+                                savedCount == 1 -> "Created ${summaries.first().title}.pdf (${FileShareHelper.formatFileSize(summaries.first().actualBytes)})$folderNote"
+                                else -> "Created $savedCount PDF file(s)$folderNote"
+                            }
                         )
                     }
-                    if (newId != null) onCreated(newId)
+                    if (summaries.size == 1 && summaries.first().withinSizeLimit) {
+                        summaries.first().docId?.let(onCreated)
+                    }
                 }
-                else -> handlePdfOpFailure(res, srcFile) { executeSplit(onCreated) }
+                else -> {
+                    outDir.deleteRecursively()
+                    handlePdfOpFailure(batchResult, srcFile, outputTitle = baseName, sourceDocIdForSplit = docId) {
+                        executeSplit(onCreated)
+                    }
+                }
             }
         }
     }
@@ -775,7 +1105,17 @@ class PdfToolsViewModel(
             val specs = state.organizerItems.map {
                 OrganizedPageSpec(it.originalPageIndex, it.extraRotationDegrees)
             }
-            when (val res = pdfManagementEngine.organizePdfPages(srcFile, specs, tempOut, pass, "Saving", ::updateProgress)) {
+            when (
+                val res = pdfManagementEngine.organizePdfPages(
+                    sourceFile = srcFile,
+                    pageSpecs = specs,
+                    outputPdf = tempOut,
+                    password = pass,
+                    progressVerb = "Saving",
+                    maxSizeBytes = state.maxExportSizeBytes,
+                    onProgress = ::updateProgress
+                )
+            ) {
                 is PdfOpResult.Success -> {
                     val newId = repository.registerGeneratedPdfAsDocument(res.data, safeTitle, specs.size)
                     val persistedFile = newId?.let { repository.getDocumentEntity(it)?.pdfPath?.let(::File) } ?: res.data
@@ -792,7 +1132,9 @@ class PdfToolsViewModel(
                     }
                     if (newId != null) onCreated(newId)
                 }
-                else -> handlePdfOpFailure(res, srcFile) { executeOrganizePages(onCreated) }
+                else -> handlePdfOpFailure(res, srcFile, outputTitle = safeTitle, sourceDocIdForSplit = docId) {
+                    executeOrganizePages(onCreated)
+                }
             }
         }
     }
@@ -867,7 +1209,16 @@ class PdfToolsViewModel(
                 colorArgb = state.textColorArgb,
                 bold = state.textBold
             )
-            when (val res = pdfManagementEngine.addTextToPdf(srcFile, spec, tempOut, pass, ::updateProgress)) {
+            when (
+                val res = pdfManagementEngine.addTextToPdf(
+                    sourceFile = srcFile,
+                    spec = spec,
+                    outputPdf = tempOut,
+                    password = pass,
+                    maxSizeBytes = state.maxExportSizeBytes,
+                    onProgress = ::updateProgress
+                )
+            ) {
                 is PdfOpResult.Success -> {
                     val newId = repository.registerGeneratedPdfAsDocument(res.data, safeTitle, doc.pageCount)
                     val persistedFile = newId?.let { repository.getDocumentEntity(it)?.pdfPath?.let(::File) } ?: res.data
@@ -885,7 +1236,9 @@ class PdfToolsViewModel(
                     }
                     if (newId != null) onCreated(newId)
                 }
-                else -> handlePdfOpFailure(res, srcFile) { executeAddText(onCreated) }
+                else -> handlePdfOpFailure(res, srcFile, outputTitle = safeTitle, sourceDocIdForSplit = docId) {
+                    executeAddText(onCreated)
+                }
             }
         }
     }
@@ -953,7 +1306,16 @@ class PdfToolsViewModel(
                 heightNorm = state.highlightHeightNorm,
                 colorArgb = state.highlightColorArgb
             )
-            when (val res = pdfManagementEngine.highlightPdf(srcFile, spec, tempOut, pass, ::updateProgress)) {
+            when (
+                val res = pdfManagementEngine.highlightPdf(
+                    sourceFile = srcFile,
+                    spec = spec,
+                    outputPdf = tempOut,
+                    password = pass,
+                    maxSizeBytes = state.maxExportSizeBytes,
+                    onProgress = ::updateProgress
+                )
+            ) {
                 is PdfOpResult.Success -> {
                     val newId = repository.registerGeneratedPdfAsDocument(res.data, safeTitle, doc.pageCount)
                     val persistedFile = newId?.let { repository.getDocumentEntity(it)?.pdfPath?.let(::File) } ?: res.data
@@ -970,7 +1332,9 @@ class PdfToolsViewModel(
                     }
                     if (newId != null) onCreated(newId)
                 }
-                else -> handlePdfOpFailure(res, srcFile) { executeHighlightPdf(onCreated) }
+                else -> handlePdfOpFailure(res, srcFile, outputTitle = safeTitle, sourceDocIdForSplit = docId) {
+                    executeHighlightPdf(onCreated)
+                }
             }
         }
     }
@@ -1055,6 +1419,7 @@ class PdfToolsViewModel(
                     widthNorm = state.signWidthNorm,
                     outputPdf = tempOut,
                     password = pass,
+                    maxSizeBytes = state.maxExportSizeBytes,
                     onProgress = ::updateProgress
                 )
             } finally {
@@ -1082,7 +1447,9 @@ class PdfToolsViewModel(
                     }
                     if (signedId != null) onCreated(signedId)
                 }
-                else -> handlePdfOpFailure(res, srcFile) { executeSignPdf(onCreated) }
+                else -> handlePdfOpFailure(res, srcFile, outputTitle = safeTitle, sourceDocIdForSplit = docId) {
+                    executeSignPdf(onCreated)
+                }
             }
         }
     }
@@ -1572,7 +1939,9 @@ class PdfToolsViewModel(
                         repository = container.documentRepository,
                         preferencesManager = container.preferencesManager,
                         pdfManagementEngine = container.pdfManagementEngine,
-                        safFolderStorage = container.safFolderStorage
+                        safFolderStorage = container.safFolderStorage,
+                        pdfSplitEngine = container.pdfSplitEngine,
+                        pdfExportSizeEnforcer = container.pdfExportSizeEnforcer
                     ) as T
                 }
             }

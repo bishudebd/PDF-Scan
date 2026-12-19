@@ -9,6 +9,7 @@ import android.os.ParcelFileDescriptor
 import android.util.Log
 import com.example.data.model.ExportImageFormat
 import com.example.data.model.PageSizeOption
+import com.example.data.model.PdfExportSizePreset
 import com.example.data.model.PdfQuality
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
@@ -57,6 +58,13 @@ sealed interface PdfInspectionResult {
 
 sealed interface PdfOpResult<out T> {
     data class Success<T>(val data: T) : PdfOpResult<T>
+    data class SizeLimitExceeded(
+        val file: File,
+        val actualBytes: Long,
+        val limitBytes: Long,
+        val pageCount: Int,
+        val warningMessage: String
+    ) : PdfOpResult<Nothing>
     data class PasswordRequired(val filePath: String) : PdfOpResult<Nothing>
     data object InvalidPassword : PdfOpResult<Nothing>
     data class CorruptedPdf(val message: String) : PdfOpResult<Nothing>
@@ -113,7 +121,8 @@ data class PdfProtectionOptions(
  */
 class PdfManagementEngine(
     private val context: Context,
-    private val imageProcessor: ImageProcessor
+    private val imageProcessor: ImageProcessor,
+    val sizeEnforcer: PdfExportSizeEnforcer = PdfExportSizeEnforcer(context, imageProcessor)
 ) {
     init {
         ensurePdfBoxInitialized(context)
@@ -165,58 +174,32 @@ class PdfManagementEngine(
         outputPdf: File,
         pageSize: PageSizeOption = PageSizeOption.A4,
         quality: PdfQuality = PdfQuality.HIGH,
+        maxSizeBytes: Long = PdfExportSizePreset.DEFAULT_MAX_PDF_EXPORT_BYTES,
         onProgress: (PdfProgress) -> Unit = {}
     ): PdfOpResult<File> = withContext(Dispatchers.IO) {
         if (imageFiles.isEmpty()) return@withContext PdfOpResult.Error("Select at least one image.")
-        val total = imageFiles.size
-        var addedPages = 0
-        try {
-            PDDocument(tempMemory()).use { doc ->
-                imageFiles.forEachIndexed { idx, imgFile ->
-                    onProgress(PdfProgress(idx, total, "Converting image ${idx + 1} of $total…"))
-                    val bitmap = imageProcessor.decodeSampledBitmapFromFile(imgFile.absolutePath, quality.maxDimensionPx)
-                        ?: return@forEachIndexed
-                    try {
-                        val (pageW, pageH) = computeTargetPageDimensions(bitmap.width, bitmap.height, pageSize)
-                        val page = PDPage(PDRectangle(pageW, pageH))
-                        doc.addPage(page)
-
-                        val jpegQualityFloat = (quality.jpegQuality / 100f).coerceIn(0.45f, 0.96f)
-                        val pdImage = JPEGFactory.createFromImage(doc, bitmap, jpegQualityFloat)
-
-                        val margin = if (pageSize == PageSizeOption.AUTO) 0f else 18f
-                        val availW = pageW - margin * 2f
-                        val availH = pageH - margin * 2f
-                        val scale = min(availW / bitmap.width.toFloat(), availH / bitmap.height.toFloat())
-                        val drawW = bitmap.width * scale
-                        val drawH = bitmap.height * scale
-                        val drawX = (pageW - drawW) / 2f
-                        val drawY = (pageH - drawH) / 2f
-
-                        PDPageContentStream(doc, page).use { cs ->
-                            cs.setNonStrokingColor(1f, 1f, 1f)
-                            cs.addRect(0f, 0f, pageW, pageH)
-                            cs.fill()
-                            cs.drawImage(pdImage, drawX, drawY, drawW, drawH)
-                        }
-                        addedPages++
-                    } finally {
-                        bitmap.recycle()
-                    }
-                }
-
-                if (addedPages == 0) {
-                    return@withContext PdfOpResult.Error("None of the selected images could be decoded.")
-                }
-
-                onProgress(PdfProgress(total, total, "Saving PDF…"))
-                saveDocumentAtomically(doc, outputPdf)
+        when (
+            val res = sizeEnforcer.generateSizeControlledPdfFromImages(
+                imagePaths = imageFiles.map { it.absolutePath },
+                outputPdf = outputPdf,
+                pageSize = pageSize,
+                startingQuality = quality,
+                maxSizeBytes = maxSizeBytes,
+                onProgress = onProgress
+            )
+        ) {
+            is PdfSizeEnforcementResult.WithinLimit -> verifyWrittenPdf(res.file)
+            is PdfSizeEnforcementResult.ExceedsLimit -> PdfOpResult.SizeLimitExceeded(
+                file = res.file,
+                actualBytes = res.actualBytes,
+                limitBytes = res.limitBytes,
+                pageCount = res.pageCount,
+                warningMessage = res.warningMessage
+            )
+            is PdfSizeEnforcementResult.Failed -> {
+                outputPdf.delete()
+                PdfOpResult.Error(res.message)
             }
-            verifyWrittenPdf(outputPdf)
-        } catch (e: Exception) {
-            Log.e(TAG, "imagesToPdf failed", e)
-            outputPdf.delete()
-            PdfOpResult.Error(e.localizedMessage ?: "Failed to create PDF from images.")
         }
     }
 
@@ -226,7 +209,8 @@ class PdfManagementEngine(
     suspend fun mergePdfs(
         sources: List<PdfSourceInput>,
         outputPdf: File,
-        onProgress: (PdfProgress) -> Unit = {}
+        onProgress: (PdfProgress) -> Unit = {},
+        maxSizeBytes: Long = PdfExportSizePreset.DEFAULT_MAX_PDF_EXPORT_BYTES
     ): PdfOpResult<File> = withContext(Dispatchers.IO) {
         if (sources.size < 2) {
             return@withContext PdfOpResult.Error("Select at least 2 PDF files to merge.")
@@ -278,7 +262,7 @@ class PdfManagementEngine(
                 onProgress(PdfProgress(totalPages, totalPages, "Writing merged PDF…"))
                 saveDocumentAtomically(merged, outputPdf)
             }
-            verifyWrittenPdf(outputPdf)
+            verifyAndEnforceSizeLimit(outputPdf, maxSizeBytes, onProgress)
         } catch (e: Exception) {
             Log.e(TAG, "mergePdfs failed", e)
             outputPdf.delete()
@@ -296,14 +280,16 @@ class PdfManagementEngine(
         selectedPageIndices: List<Int>,
         outputPdf: File,
         password: String = "",
-        onProgress: (PdfProgress) -> Unit = {}
+        onProgress: (PdfProgress) -> Unit = {},
+        maxSizeBytes: Long = PdfExportSizePreset.DEFAULT_MAX_PDF_EXPORT_BYTES
     ): PdfOpResult<File> = organizePdfPages(
         sourceFile = sourceFile,
         pageSpecs = selectedPageIndices.distinct().map { OrganizedPageSpec(it, 0) },
         outputPdf = outputPdf,
         password = password,
         progressVerb = "Extracting",
-        onProgress = onProgress
+        onProgress = onProgress,
+        maxSizeBytes = maxSizeBytes
     )
 
     /**
@@ -402,6 +388,7 @@ class PdfManagementEngine(
                             pageCount = pageCount
                         )
                     )
+                    is PdfOpResult.SizeLimitExceeded -> check
                     is PdfOpResult.Error -> check
                     is PdfOpResult.CorruptedPdf -> check
                     is PdfOpResult.PasswordRequired -> check
@@ -506,7 +493,8 @@ class PdfManagementEngine(
         outputPdf: File,
         password: String = "",
         progressVerb: String = "Processing",
-        onProgress: (PdfProgress) -> Unit = {}
+        onProgress: (PdfProgress) -> Unit = {},
+        maxSizeBytes: Long = PdfExportSizePreset.DEFAULT_MAX_PDF_EXPORT_BYTES
     ): PdfOpResult<File> = withContext(Dispatchers.IO) {
         if (pageSpecs.isEmpty()) {
             return@withContext PdfOpResult.Error("At least one page must remain in the output PDF.")
@@ -537,7 +525,7 @@ class PdfManagementEngine(
                     saveDocumentAtomically(outDoc, outputPdf)
                 }
             }
-            verifyWrittenPdf(outputPdf)
+            verifyAndEnforceSizeLimit(outputPdf, maxSizeBytes, onProgress)
         } catch (_: InvalidPasswordException) {
             if (password.isEmpty()) PdfOpResult.PasswordRequired(sourceFile.absolutePath)
             else PdfOpResult.InvalidPassword
@@ -559,6 +547,7 @@ class PdfManagementEngine(
         spec: PdfTextAnnotationSpec,
         outputPdf: File,
         password: String = "",
+        maxSizeBytes: Long = PdfExportSizePreset.DEFAULT_MAX_PDF_EXPORT_BYTES,
         onProgress: (PdfProgress) -> Unit = {}
     ): PdfOpResult<File> = withContext(Dispatchers.IO) {
         val cleanText = spec.text.trim()
@@ -606,7 +595,7 @@ class PdfManagementEngine(
                 onProgress(PdfProgress(3, 3, "Saving annotated PDF…"))
                 saveDocumentAtomically(doc, outputPdf)
             }
-            verifyWrittenPdf(outputPdf)
+            verifyAndEnforceSizeLimit(outputPdf, maxSizeBytes, onProgress)
         } catch (_: InvalidPasswordException) {
             if (password.isEmpty()) PdfOpResult.PasswordRequired(sourceFile.absolutePath)
             else PdfOpResult.InvalidPassword
@@ -628,6 +617,7 @@ class PdfManagementEngine(
         spec: PdfHighlightSpec,
         outputPdf: File,
         password: String = "",
+        maxSizeBytes: Long = PdfExportSizePreset.DEFAULT_MAX_PDF_EXPORT_BYTES,
         onProgress: (PdfProgress) -> Unit = {}
     ): PdfOpResult<File> = withContext(Dispatchers.IO) {
         if (!sourceFile.exists() || !hasPdfHeader(sourceFile)) {
@@ -670,7 +660,7 @@ class PdfManagementEngine(
                 onProgress(PdfProgress(3, 3, "Saving highlighted PDF…"))
                 saveDocumentAtomically(doc, outputPdf)
             }
-            verifyWrittenPdf(outputPdf)
+            verifyAndEnforceSizeLimit(outputPdf, maxSizeBytes, onProgress)
         } catch (_: InvalidPasswordException) {
             if (password.isEmpty()) PdfOpResult.PasswordRequired(sourceFile.absolutePath)
             else PdfOpResult.InvalidPassword
@@ -697,6 +687,7 @@ class PdfManagementEngine(
         widthNorm: Float,
         outputPdf: File,
         password: String = "",
+        maxSizeBytes: Long = PdfExportSizePreset.DEFAULT_MAX_PDF_EXPORT_BYTES,
         onProgress: (PdfProgress) -> Unit = {}
     ): PdfOpResult<File> = withContext(Dispatchers.IO) {
         if (!sourceFile.exists() || !hasPdfHeader(sourceFile)) {
@@ -729,7 +720,7 @@ class PdfManagementEngine(
                 onProgress(PdfProgress(3, 3, "Saving signed PDF…"))
                 saveDocumentAtomically(doc, outputPdf)
             }
-            verifyWrittenPdf(outputPdf)
+            verifyAndEnforceSizeLimit(outputPdf, maxSizeBytes, onProgress)
         } catch (_: InvalidPasswordException) {
             if (password.isEmpty()) PdfOpResult.PasswordRequired(sourceFile.absolutePath)
             else PdfOpResult.InvalidPassword
@@ -1066,6 +1057,26 @@ class PdfManagementEngine(
             }
         } finally {
             if (tmpFile.exists()) tmpFile.delete()
+        }
+    }
+
+    private suspend fun verifyAndEnforceSizeLimit(
+        outputPdf: File,
+        maxSizeBytes: Long,
+        onProgress: (PdfProgress) -> Unit
+    ): PdfOpResult<File> {
+        val basic = verifyWrittenPdf(outputPdf)
+        if (basic !is PdfOpResult.Success) return basic
+        return when (val check = sizeEnforcer.enforceLimitOnPdf(outputPdf, maxSizeBytes, onProgress = onProgress)) {
+            is PdfSizeEnforcementResult.WithinLimit -> PdfOpResult.Success(check.file)
+            is PdfSizeEnforcementResult.ExceedsLimit -> PdfOpResult.SizeLimitExceeded(
+                file = check.file,
+                actualBytes = check.actualBytes,
+                limitBytes = check.limitBytes,
+                pageCount = check.pageCount,
+                warningMessage = check.warningMessage
+            )
+            is PdfSizeEnforcementResult.Failed -> PdfOpResult.Error(check.message)
         }
     }
 

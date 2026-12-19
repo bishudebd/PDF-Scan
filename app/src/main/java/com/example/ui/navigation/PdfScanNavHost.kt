@@ -5,8 +5,11 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
@@ -54,6 +57,7 @@ import com.example.ui.screens.BackupRestoreScreen
 import com.example.ui.screens.CameraScannerScreen
 import com.example.ui.screens.CropEditScreen
 import com.example.ui.screens.EnhanceScreen
+import com.example.ui.screens.ExistingPdfEditorScreen
 import com.example.ui.screens.FoldersScreen
 import com.example.ui.screens.HomeDashboardScreen
 import com.example.ui.screens.IdCardScannerScreen
@@ -67,6 +71,7 @@ import com.example.ui.screens.SplashScreen
 import com.example.ui.theme.CobaltBlue
 import com.example.ui.theme.CobaltBlueSoft
 import com.example.ui.viewmodel.ActivePdfTool
+import com.example.ui.viewmodel.ExistingPdfEditorViewModel
 import com.example.ui.viewmodel.IdCardScannerViewModel
 import com.example.ui.viewmodel.MainViewModel
 import com.example.ui.viewmodel.PdfPreviewViewModel
@@ -92,8 +97,10 @@ object Routes {
     const val CROP_EDIT = "crop_edit"
     const val ENHANCE = "enhance"
     const val PDF_PREVIEW = "pdf_preview/{documentId}"
+    const val EXISTING_PDF_EDITOR = "existing_pdf_editor/{documentId}"
 
     fun pdfPreview(documentId: Long) = "pdf_preview/$documentId"
+    fun existingPdfEditor(documentId: Long) = "existing_pdf_editor/$documentId"
 }
 
 private data class BottomNavTab(
@@ -143,6 +150,17 @@ fun PdfScanNavHost(
         }
     }
 
+    // SAF OpenDocument for importing any external PDF from Home
+    val importPdfHomeLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            mainViewModel.importExternalPdf(uri, uri.lastPathSegment) { docId ->
+                navController.navigate(Routes.pdfPreview(docId))
+            }
+        }
+    }
+
     fun startCameraScan(mode: ScanMode = ScanMode.DOCUMENT) {
         scannerViewModel.startFreshSession(mode = mode)
         navController.navigate(Routes.CAMERA_SCANNER)
@@ -188,7 +206,8 @@ fun PdfScanNavHost(
             if (showBottomBar) {
                 NavigationBar(
                     containerColor = MaterialTheme.colorScheme.surface,
-                    tonalElevation = 4.dp
+                    tonalElevation = 4.dp,
+                    windowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
                 ) {
                     bottomTabs.forEach { tab ->
                         val selected = currentRoute == tab.route
@@ -279,6 +298,7 @@ fun PdfScanNavHost(
                         totalDocCount = allDocs.size,
                         folders = allFolders,
                         onScanDocument = { startCameraScan(ScanMode.DOCUMENT) },
+                        onImportPdf = { importPdfHomeLauncher.launch(arrayOf("application/pdf")) },
                         onImportImages = { launchPhotoPicker() },
                         onImageToPdf = { openTool(ActivePdfTool.IMAGE_TO_PDF) },
                         onPdfToImages = { openTool(ActivePdfTool.PDF_TO_IMAGES) },
@@ -304,6 +324,9 @@ fun PdfScanNavHost(
                         },
                         onOpenSettings = { navController.navigate(Routes.SETTINGS) },
                         onOpenDocument = { docId -> navController.navigate(Routes.pdfPreview(docId)) },
+                        onEditPdfPages = { docId -> navController.navigate(Routes.existingPdfEditor(docId)) },
+                        onToggleFavorite = { docId -> mainViewModel.toggleFavorite(docId) },
+                        onCopyDocument = { docId -> mainViewModel.copyDocument(docId) },
                         onRenameDocument = { id, title -> mainViewModel.renameDocument(id, title) },
                         onMoveDocument = { id, folderId -> mainViewModel.moveDocumentToFolder(id, folderId) },
                         onDeleteDocument = { id -> mainViewModel.deleteDocument(id) }
@@ -314,7 +337,8 @@ fun PdfScanNavHost(
                     MyDocumentsScreen(
                         viewModel = mainViewModel,
                         onScanNew = { startCameraScan(ScanMode.DOCUMENT) },
-                        onOpenDocument = { docId -> navController.navigate(Routes.pdfPreview(docId)) }
+                        onOpenDocument = { docId -> navController.navigate(Routes.pdfPreview(docId)) },
+                        onEditPdfPages = { docId -> navController.navigate(Routes.existingPdfEditor(docId)) }
                     )
                 }
 
@@ -491,8 +515,35 @@ fun PdfScanNavHost(
                                 navController.navigate(Routes.ENHANCE)
                             }
                         },
+                        onEditPdfPages = { id ->
+                            navController.navigate(Routes.existingPdfEditor(id))
+                        },
                         onOpenToolForDocument = { tool, id ->
                             openTool(tool, id)
+                        }
+                    )
+                }
+
+                composable(
+                    route = Routes.EXISTING_PDF_EDITOR,
+                    arguments = listOf(navArgument("documentId") { type = NavType.LongType })
+                ) { entry ->
+                    val docId = entry.arguments?.getLong("documentId") ?: return@composable
+                    val editorViewModel: ExistingPdfEditorViewModel = viewModel(
+                        key = "pdf_editor_$docId",
+                        factory = ExistingPdfEditorViewModel.factory(docId, container)
+                    )
+                    ExistingPdfEditorScreen(
+                        viewModel = editorViewModel,
+                        onBack = { navController.popBackStack() },
+                        onSavedDocument = { savedDocId ->
+                            mainViewModel.postMessage("PDF saved safely")
+                            navController.navigate(Routes.pdfPreview(savedDocId)) {
+                                popUpTo(Routes.HOME) { inclusive = false }
+                            }
+                        },
+                        onOpenSplitTool = { splitDocId ->
+                            openTool(ActivePdfTool.SPLIT, splitDocId)
                         }
                     )
                 }

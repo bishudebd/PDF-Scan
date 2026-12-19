@@ -7,12 +7,16 @@ import androidx.room.Index
 import androidx.room.PrimaryKey
 import androidx.room.Relation
 
-@Entity(tableName = "folders")
+@Entity(
+    tableName = "folders",
+    indices = [Index("parentFolderId")]
+)
 data class FolderEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
     val name: String,
     val colorArgb: Long = 0xFF2563EB,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val parentFolderId: Long? = null
 )
 
 @Entity(
@@ -25,7 +29,7 @@ data class FolderEntity(
             onDelete = ForeignKey.SET_NULL
         )
     ],
-    indices = [Index("folderId"), Index("updatedAt")]
+    indices = [Index("folderId"), Index("updatedAt"), Index("isFavorite")]
 )
 data class ScannedDocumentEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
@@ -37,6 +41,7 @@ data class ScannedDocumentEntity(
     val folderId: Long? = null,
     val ocrText: String = "",
     val isSigned: Boolean = false,
+    val isFavorite: Boolean = false,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
 )
@@ -77,5 +82,6 @@ data class DocumentWithPages(
 
 data class FolderWithCount(
     @Embedded val folder: FolderEntity,
-    val documentCount: Int
+    val documentCount: Int,
+    val subfolderCount: Int = 0
 )

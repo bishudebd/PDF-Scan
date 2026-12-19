@@ -17,6 +17,9 @@ interface DocumentDao {
     @Query("SELECT * FROM scanned_documents ORDER BY updatedAt DESC LIMIT :limit")
     fun observeRecentDocuments(limit: Int = 6): Flow<List<ScannedDocumentEntity>>
 
+    @Query("SELECT * FROM scanned_documents WHERE isFavorite = 1 ORDER BY updatedAt DESC")
+    fun observeFavoriteDocuments(): Flow<List<ScannedDocumentEntity>>
+
     @Query(
         """
         SELECT * FROM scanned_documents
@@ -52,6 +55,27 @@ interface DocumentDao {
     @Query("UPDATE scanned_documents SET folderId = :folderId, updatedAt = :updatedAt WHERE id = :documentId")
     suspend fun moveDocumentToFolder(documentId: Long, folderId: Long?, updatedAt: Long = System.currentTimeMillis())
 
+    @Query("UPDATE scanned_documents SET folderId = :folderId, updatedAt = :updatedAt WHERE id IN (:documentIds)")
+    suspend fun moveDocumentsToFolder(
+        documentIds: List<Long>,
+        folderId: Long?,
+        updatedAt: Long = System.currentTimeMillis()
+    )
+
+    @Query("UPDATE scanned_documents SET isFavorite = :isFavorite, updatedAt = :updatedAt WHERE id = :documentId")
+    suspend fun setDocumentFavorite(
+        documentId: Long,
+        isFavorite: Boolean,
+        updatedAt: Long = System.currentTimeMillis()
+    )
+
+    @Query("UPDATE scanned_documents SET isFavorite = :isFavorite, updatedAt = :updatedAt WHERE id IN (:documentIds)")
+    suspend fun setDocumentsFavorite(
+        documentIds: List<Long>,
+        isFavorite: Boolean,
+        updatedAt: Long = System.currentTimeMillis()
+    )
+
     @Query("UPDATE scanned_documents SET ocrText = :ocrText, updatedAt = :updatedAt WHERE id = :documentId")
     suspend fun updateOcrText(documentId: Long, ocrText: String, updatedAt: Long = System.currentTimeMillis())
 
@@ -68,13 +92,13 @@ interface DocumentDao {
     @Query("DELETE FROM document_pages WHERE id = :pageId")
     suspend fun deletePageById(pageId: Long)
 
-    // Folders
+    // Folders & Subfolders
     @Query(
         """
-        SELECT f.*, COUNT(d.id) AS documentCount
+        SELECT f.*,
+               (SELECT COUNT(*) FROM scanned_documents d WHERE d.folderId = f.id) AS documentCount,
+               (SELECT COUNT(*) FROM folders sf WHERE sf.parentFolderId = f.id) AS subfolderCount
         FROM folders f
-        LEFT JOIN scanned_documents d ON d.folderId = f.id
-        GROUP BY f.id
         ORDER BY f.createdAt DESC
         """
     )
@@ -83,11 +107,17 @@ interface DocumentDao {
     @Query("SELECT * FROM folders ORDER BY name ASC")
     fun observeAllFolders(): Flow<List<FolderEntity>>
 
+    @Query("SELECT * FROM folders WHERE id = :folderId")
+    suspend fun getFolderById(folderId: Long): FolderEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertFolder(folder: FolderEntity): Long
 
     @Query("UPDATE folders SET name = :newName, colorArgb = :colorArgb WHERE id = :folderId")
     suspend fun updateFolder(folderId: Long, newName: String, colorArgb: Long)
+
+    @Query("UPDATE folders SET parentFolderId = :newParentId WHERE parentFolderId = :oldParentId")
+    suspend fun reparentSubfolders(oldParentId: Long, newParentId: Long?)
 
     @Query("DELETE FROM folders WHERE id = :folderId")
     suspend fun deleteFolderById(folderId: Long)

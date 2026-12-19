@@ -9,13 +9,17 @@ import com.example.data.local.PreferencesManager
 import com.example.data.model.CropQuad
 import com.example.data.model.DraftScanPage
 import com.example.data.model.PageSizeOption
+import com.example.data.model.PdfExportSizePreset
 import com.example.data.model.PdfQuality
 import com.example.data.model.ScanFilter
 import com.example.data.model.ScanMode
 import com.example.data.repository.DocumentRepository
+import com.example.data.repository.DraftPdfSaveOutcome
 import com.example.engine.CropGeometry
 import com.example.engine.DocumentScannerEngine
 import com.example.engine.FileShareHelper
+import com.example.engine.PdfExportSizeEnforcer
+import com.example.engine.PdfSizeEnforcementResult
 import com.example.engine.ScannerPreflightStatus
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -39,11 +43,14 @@ data class ScannerEditorUiState(
     val editingDocumentId: Long? = null,
     val pageSize: PageSizeOption = PageSizeOption.A4,
     val pdfQuality: PdfQuality = PdfQuality.HIGH,
+    val exportSizePreset: PdfExportSizePreset = PdfExportSizePreset.BALANCED,
+    val maxExportSizeBytes: Long = PdfExportSizePreset.DEFAULT_MAX_PDF_EXPORT_BYTES,
     val isProcessing: Boolean = false,
     val processingLabel: String = "",
     val infoMessage: String? = null,
     val errorMessage: String? = null,
-    val lowStorageStatus: ScannerPreflightStatus.LowStorage? = null
+    val lowStorageStatus: ScannerPreflightStatus.LowStorage? = null,
+    val oversizedWarning: DraftPdfSaveOutcome.OversizedWarning? = null
 ) {
     val activePage: DraftScanPage?
         get() = pages.getOrNull(activePageIndex)
@@ -55,7 +62,8 @@ data class ScannerEditorUiState(
 class ScannerEditorViewModel(
     private val repository: DocumentRepository,
     private val preferencesManager: PreferencesManager,
-    val scannerEngine: DocumentScannerEngine
+    val scannerEngine: DocumentScannerEngine,
+    private val pdfExportSizeEnforcer: PdfExportSizeEnforcer? = null
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(ScannerEditorUiState())
@@ -69,30 +77,44 @@ class ScannerEditorViewModel(
         viewModelScope.launch {
             val saved = preferencesManager.settingsFlow.first()
             if (!hasExplicitAutoCaptureToggle) {
-                _uiState.update { it.copy(autoCaptureEnabled = saved.autoCaptureEnabled) }
+                _uiState.update {
+                    it.copy(
+                        autoCaptureEnabled = saved.autoCaptureEnabled,
+                        exportSizePreset = saved.pdfExportSizePreset,
+                        maxExportSizeBytes = saved.effectiveMaxPdfBytes
+                    )
+                }
             }
         }
     }
 
     fun startFreshSession(mode: ScanMode = ScanMode.DOCUMENT, folderId: Long? = null) {
+        hasExplicitAutoCaptureToggle = false
         viewModelScope.launch {
             val settings = preferencesManager.settingsFlow.first()
-            hasExplicitAutoCaptureToggle = false
             val prefix = when (mode) {
                 ScanMode.ID_CARD -> "ID_Card"
                 ScanMode.OCR -> "OCR_Scan"
                 ScanMode.DOCUMENT -> "Scan"
             }
             val storageCheck = scannerEngine.checkStorage()
-            _uiState.value = ScannerEditorUiState(
-                scanMode = mode,
-                autoCaptureEnabled = settings.autoCaptureEnabled,
-                documentTitle = FileShareHelper.generateDefaultDocTitle(prefix),
-                targetFolderId = folderId,
-                pageSize = settings.defaultPageSize,
-                pdfQuality = settings.defaultPdfQuality,
-                lowStorageStatus = storageCheck as? ScannerPreflightStatus.LowStorage
-            )
+            _uiState.update { current ->
+                ScannerEditorUiState(
+                    scanMode = mode,
+                    autoCaptureEnabled = if (hasExplicitAutoCaptureToggle) {
+                        current.autoCaptureEnabled
+                    } else {
+                        settings.autoCaptureEnabled
+                    },
+                    documentTitle = FileShareHelper.generateDefaultDocTitle(prefix),
+                    targetFolderId = folderId,
+                    pageSize = settings.defaultPageSize,
+                    pdfQuality = settings.defaultPdfQuality,
+                    exportSizePreset = settings.pdfExportSizePreset,
+                    maxExportSizeBytes = settings.effectiveMaxPdfBytes,
+                    lowStorageStatus = storageCheck as? ScannerPreflightStatus.LowStorage
+                )
+            }
         }
     }
 
@@ -645,25 +667,117 @@ class ScannerEditorViewModel(
         _uiState.update { it.copy(pdfQuality = quality) }
     }
 
+    fun updateExportSizePreset(preset: PdfExportSizePreset) {
+        val targetBytes = if (preset == PdfExportSizePreset.CUSTOM) {
+            _uiState.value.maxExportSizeBytes
+        } else {
+            preset.defaultLimitBytes
+        }
+        _uiState.update { it.copy(exportSizePreset = preset, maxExportSizeBytes = targetBytes) }
+        viewModelScope.launch { preferencesManager.setPdfExportSizePreset(preset) }
+    }
+
+    fun updateCustomMaxExportMb(megabytes: Double) {
+        val clampedBytes = (megabytes.coerceIn(0.5, 100.0) * 1024.0 * 1024.0).toLong()
+        _uiState.update {
+            it.copy(exportSizePreset = PdfExportSizePreset.CUSTOM, maxExportSizeBytes = clampedBytes)
+        }
+        viewModelScope.launch { preferencesManager.setCustomMaxPdfExportSizeBytes(clampedBytes) }
+    }
+
+    fun dismissOversizedWarning() {
+        _uiState.value.oversizedWarning?.pendingPdfFile?.delete()
+        _uiState.update { it.copy(oversizedWarning = null) }
+    }
+
     fun saveDocumentAsPdf(onSaved: (Long) -> Unit) {
         val state = _uiState.value
         if (state.pages.isEmpty()) return
         if (!ensureStorageAvailable(DocumentScannerEngine.MIN_EXPORT_STORAGE_BYTES)) return
         viewModelScope.launch {
-            _uiState.update { it.copy(isProcessing = true, processingLabel = "Generating high-resolution PDF…") }
-            val docId = repository.saveDraftSessionAsDocument(
+            _uiState.update {
+                it.copy(
+                    isProcessing = true,
+                    processingLabel = "Generating PDF (max ${FileShareHelper.formatFileSize(state.maxExportSizeBytes)})…",
+                    oversizedWarning = null
+                )
+            }
+            val outcome = repository.saveDraftSessionWithSizeCheck(
                 title = state.documentTitle,
                 pages = state.pages,
                 pageSize = state.pageSize,
                 quality = state.pdfQuality,
+                maxSizeBytes = state.maxExportSizeBytes,
                 folderId = state.targetFolderId,
                 existingDocumentId = state.editingDocumentId
             )
-            _uiState.update { it.copy(isProcessing = false) }
-            if (docId != null) {
-                onSaved(docId)
-            } else {
-                _uiState.update { it.copy(errorMessage = "Failed to generate PDF — check available storage") }
+            when (outcome) {
+                is DraftPdfSaveOutcome.Saved -> {
+                    _uiState.update { it.copy(isProcessing = false, oversizedWarning = null) }
+                    onSaved(outcome.documentId)
+                }
+                is DraftPdfSaveOutcome.OversizedWarning -> {
+                    _uiState.update { it.copy(isProcessing = false, oversizedWarning = outcome) }
+                }
+                is DraftPdfSaveOutcome.Failed -> {
+                    _uiState.update { it.copy(isProcessing = false, errorMessage = outcome.message) }
+                }
+            }
+        }
+    }
+
+    fun compressFurtherAndSave(onSaved: (Long) -> Unit) {
+        val warning = _uiState.value.oversizedWarning ?: return
+        val enforcer = pdfExportSizeEnforcer ?: return
+        val state = _uiState.value
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isProcessing = true,
+                    processingLabel = "Compressing further to fit ${FileShareHelper.formatFileSize(warning.limitBytes)}…"
+                )
+            }
+            val outFile = File(repository.scanCacheDir, "further_cmp_${System.currentTimeMillis()}.pdf")
+            warning.pendingPdfFile.copyTo(outFile, overwrite = true)
+            when (
+                val res = enforcer.compressFurtherExplicitly(
+                    pdfFile = outFile,
+                    maxSizeBytes = warning.limitBytes
+                )
+            ) {
+                is PdfSizeEnforcementResult.WithinLimit -> {
+                    val docId = repository.registerGeneratedPdfAsDocument(
+                        generatedPdfFile = res.file,
+                        title = state.documentTitle.trim().ifBlank { FileShareHelper.generateDefaultDocTitle() },
+                        pageCount = res.pageCount,
+                        folderId = state.targetFolderId
+                    )
+                    warning.pendingPdfFile.delete()
+                    outFile.delete()
+                    _uiState.update { it.copy(isProcessing = false, oversizedWarning = null) }
+                    if (docId != null) {
+                        onSaved(docId)
+                    } else {
+                        _uiState.update { it.copy(errorMessage = "Could not save compressed PDF") }
+                    }
+                }
+                is PdfSizeEnforcementResult.ExceedsLimit -> {
+                    warning.pendingPdfFile.delete()
+                    _uiState.update {
+                        it.copy(
+                            isProcessing = false,
+                            oversizedWarning = warning.copy(
+                                pendingPdfFile = res.file,
+                                actualBytes = res.actualBytes,
+                                warningMessage = res.warningMessage
+                            )
+                        )
+                    }
+                }
+                is PdfSizeEnforcementResult.Failed -> {
+                    outFile.delete()
+                    _uiState.update { it.copy(isProcessing = false, errorMessage = res.message) }
+                }
             }
         }
     }
@@ -718,7 +832,8 @@ class ScannerEditorViewModel(
                     return ScannerEditorViewModel(
                         repository = container.documentRepository,
                         preferencesManager = container.preferencesManager,
-                        scannerEngine = container.scannerEngine
+                        scannerEngine = container.scannerEngine,
+                        pdfExportSizeEnforcer = container.pdfExportSizeEnforcer
                     ) as T
                 }
             }

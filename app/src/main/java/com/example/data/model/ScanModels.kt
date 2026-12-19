@@ -99,7 +99,67 @@ enum class DocumentSortOrder(val label: String) {
     SIZE_DESC("Largest Size")
 }
 
+enum class DocumentLibraryFilter(val label: String) {
+    ALL("All"),
+    RECENT("Recent"),
+    FAVORITES("Favourites")
+}
+
 enum class ExportImageFormat(val label: String, val extension: String, val mimeType: String) {
     JPG("JPEG (.jpg)", "jpg", "image/jpeg"),
     PNG("PNG (.png)", "png", "image/png")
 }
+
+/**
+ * Strict PDF export size presets.
+ * Default maximum export limit is strictly 5 MB (5,242,880 bytes).
+ */
+enum class PdfExportSizePreset(
+    val label: String,
+    val subtitle: String,
+    val preferredQuality: PdfQuality,
+    val defaultLimitBytes: Long
+) {
+    HIGH_QUALITY(
+        label = "High Quality",
+        subtitle = "Sharpest detail, strictly capped under 5 MB",
+        preferredQuality = PdfQuality.HIGH,
+        defaultLimitBytes = 5L * 1024L * 1024L
+    ),
+    BALANCED(
+        label = "Balanced (5 MB Max)",
+        subtitle = "Recommended clarity strictly under 5 MB",
+        preferredQuality = PdfQuality.MEDIUM,
+        defaultLimitBytes = 5L * 1024L * 1024L
+    ),
+    SMALL_SIZE(
+        label = "Small Size",
+        subtitle = "Compact PDF strictly under 1.5 MB",
+        preferredQuality = PdfQuality.LOW,
+        defaultLimitBytes = 1_572_864L
+    ),
+    CUSTOM(
+        label = "Custom Target Size",
+        subtitle = "Set your own maximum size in MB",
+        preferredQuality = PdfQuality.HIGH,
+        defaultLimitBytes = 5L * 1024L * 1024L
+    );
+
+    companion object {
+        const val DEFAULT_MAX_PDF_EXPORT_BYTES: Long = 5L * 1024L * 1024L // 5,242,880 bytes
+        const val SMALL_PDF_EXPORT_BYTES: Long = 1_572_864L              // 1.5 MB
+        const val MIN_CUSTOM_PDF_EXPORT_BYTES: Long = 256L * 1024L       // 256 KB
+        const val MAX_CUSTOM_PDF_EXPORT_BYTES: Long = 50L * 1024L * 1024L // 50 MB
+
+        fun fromName(name: String): PdfExportSizePreset =
+            entries.firstOrNull { it.name == name } ?: BALANCED
+    }
+}
+
+enum class PdfSplitMode(val label: String, val subtitle: String) {
+    EXTRACT_EVERY_PAGE("Every Page (1-by-1)", "Creates Document_Page_01.pdf .. NN.pdf"),
+    SELECTED_PAGES("Selected Pages", "Save picked pages as 1 PDF or separate files"),
+    SPLIT_EVERY_N("Split Every N", "Split every 1, 2, 5, or 10 pages"),
+    CUSTOM_RANGES("Custom Ranges", "e.g. 1-3, 5, 7-10")
+}
+

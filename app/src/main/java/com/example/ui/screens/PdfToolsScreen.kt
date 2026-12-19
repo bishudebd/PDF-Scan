@@ -14,11 +14,16 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -83,11 +88,17 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material3.Switch
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.data.local.ScannedDocumentEntity
 import com.example.data.model.ExportImageFormat
+import com.example.data.model.PdfExportSizePreset
 import com.example.data.model.PdfQuality
+import com.example.data.model.PdfSplitMode
 import com.example.engine.FileShareHelper
 import com.example.ui.components.MetadataPill
 import com.example.ui.components.PdfPasswordPromptDialog
@@ -200,6 +211,7 @@ fun PdfToolsScreen(
             modifier = Modifier.testTag("pdf_tools_screen"),
             snackbarHost = { SnackbarHost(snackbarHostState) },
             containerColor = MaterialTheme.colorScheme.background,
+            contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
             topBar = {
                 TopAppBar(
                     title = {
@@ -229,6 +241,7 @@ fun PdfToolsScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
+                    .imePadding()
             ) {
                 when (state.activeTool) {
                     ActivePdfTool.HUB -> ToolsHubGrid(
@@ -356,6 +369,51 @@ fun PdfToolsScreen(
                 confirmButton = {
                     TextButton(onClick = { viewModel.dismissErrorDialog() }) {
                         Text("OK")
+                    }
+                }
+            )
+        }
+
+        state.oversizedPrompt?.let { prompt ->
+            AlertDialog(
+                onDismissRequest = { viewModel.dismissOversizedPrompt() },
+                icon = { Icon(Icons.Filled.WarningAmber, contentDescription = null, tint = AccentAmber) },
+                title = { Text("PDF Exceeds Size Limit", style = MaterialTheme.typography.titleLarge) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(prompt.warningMessage, style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = "Actual size: ${FileShareHelper.formatFileSize(prompt.actualBytes)} · Target max: ${FileShareHelper.formatFileSize(prompt.limitBytes)} · ${prompt.pageCount} page(s)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = { viewModel.compressFurtherOversizedPdf(onOpenDocument) },
+                        colors = ButtonDefaults.buttonColors(containerColor = CobaltBlue),
+                        modifier = Modifier.testTag("pdf_tools_compress_further_button")
+                    ) {
+                        Text("Compress Further")
+                    }
+                },
+                dismissButton = {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        prompt.sourceDocIdForSplit?.let { splitDocId ->
+                            TextButton(
+                                onClick = {
+                                    viewModel.dismissOversizedPrompt()
+                                    viewModel.selectTool(ActivePdfTool.SPLIT, preselectDocId = splitDocId)
+                                },
+                                modifier = Modifier.testTag("pdf_tools_split_oversized_button")
+                            ) {
+                                Text("Split PDF")
+                            }
+                        }
+                        TextButton(onClick = { viewModel.dismissOversizedPrompt() }) {
+                            Text("Cancel")
+                        }
                     }
                 }
             )
@@ -659,6 +717,9 @@ private fun SplitPdfPanel(
     onImportPdf: () -> Unit,
     onSplitCreated: (Long) -> Unit
 ) {
+    val context = LocalContext.current
+    val totalPages = state.splitPageThumbnails.size
+
     LazyColumn(
         contentPadding = PaddingValues(20.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -688,54 +749,207 @@ private fun SplitPdfPanel(
             )
         }
 
-        if (state.splitPageThumbnails.isNotEmpty()) {
+        if (totalPages > 0) {
+            // Split Mode Selector
             item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        "Tap Pages to Extract (${state.selectedSplitPageIndices.size}/${state.splitPageThumbnails.size})",
-                        style = MaterialTheme.typography.titleSmall
-                    )
-                    TextButton(onClick = { viewModel.selectAllSplitPages() }) {
-                        Text("Select All")
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Split Mode", style = MaterialTheme.typography.titleSmall)
+                        MetadataPill(text = "Max ${FileShareHelper.formatFileSize(state.maxExportSizeBytes)}/file")
                     }
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(PdfSplitMode.entries) { mode ->
+                            FilterChip(
+                                selected = state.splitMode == mode,
+                                onClick = { viewModel.selectSplitMode(mode) },
+                                label = { Text(mode.label) },
+                                modifier = Modifier.testTag("split_mode_${mode.name.lowercase()}")
+                            )
+                        }
+                    }
+                    Text(
+                        text = state.splitMode.subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
 
-            item {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    itemsIndexed(state.splitPageThumbnails) { idx, path ->
-                        val selected = idx in state.selectedSplitPageIndices
-                        Box(
-                            modifier = Modifier
-                                .size(width = 96.dp, height = 132.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .border(
-                                    width = if (selected) 2.5.dp else 1.dp,
-                                    color = if (selected) CobaltBlue else MaterialTheme.colorScheme.outline,
-                                    shape = RoundedCornerShape(12.dp)
-                                )
-                                .clickable { viewModel.toggleSplitPage(idx) }
+            // Mode-specific controls
+            when (state.splitMode) {
+                PdfSplitMode.EXTRACT_EVERY_PAGE -> {
+                    item {
+                        Card(
+                            shape = RoundedCornerShape(14.dp),
+                            colors = CardDefaults.cardColors(containerColor = CobaltBlueSoft.copy(alpha = 0.55f)),
+                            border = BorderStroke(1.dp, CobaltBlue.copy(alpha = 0.25f))
                         ) {
-                            AsyncImage(
-                                model = File(path),
-                                contentDescription = "Page ${idx + 1}",
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                            Surface(
-                                shape = RoundedCornerShape(bottomEnd = 8.dp),
-                                color = if (selected) CobaltBlue else Color.Black.copy(alpha = 0.6f),
-                                modifier = Modifier.align(Alignment.TopStart)
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 Text(
-                                    text = "P${idx + 1}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Color.White,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    text = "Will generate $totalPages individual PDF file(s)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = CobaltBlue
+                                )
+                                val base = state.splitOutputTitle.trim().removeSuffix("_Split").ifBlank { "Document" }
+                                Text(
+                                    text = "${base}_Page_01.pdf … ${base}_Page_${totalPages.toString().padStart(2, '0')}.pdf (preserves original text, vectors & dimensions)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+
+                PdfSplitMode.SELECTED_PAGES -> {
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "Tap Pages (${state.selectedSplitPageIndices.size}/$totalPages)",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Row {
+                                TextButton(onClick = { viewModel.selectAllSplitPages() }) { Text("All") }
+                                TextButton(onClick = { viewModel.clearSplitSelection() }) { Text("Clear") }
+                            }
+                        }
+                    }
+
+                    item {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            itemsIndexed(state.splitPageThumbnails) { idx, path ->
+                                val selected = idx in state.selectedSplitPageIndices
+                                Box(
+                                    modifier = Modifier
+                                        .size(width = 96.dp, height = 132.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .border(
+                                            width = if (selected) 2.5.dp else 1.dp,
+                                            color = if (selected) CobaltBlue else MaterialTheme.colorScheme.outline,
+                                            shape = RoundedCornerShape(12.dp)
+                                        )
+                                        .clickable { viewModel.toggleSplitPage(idx) }
+                                        .testTag("split_page_thumb_$idx")
+                                ) {
+                                    AsyncImage(
+                                        model = File(path),
+                                        contentDescription = "Page ${idx + 1}",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(bottomEnd = 8.dp),
+                                        color = if (selected) CobaltBlue else Color.Black.copy(alpha = 0.6f),
+                                        modifier = Modifier.align(Alignment.TopStart)
+                                    ) {
+                                        Text(
+                                            text = "P${idx + 1}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color.White,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Save Each Selected Page Separately", style = MaterialTheme.typography.bodyLarge)
+                                Text(
+                                    text = if (state.splitSelectedAsIndividual) {
+                                        "Creates one individual PDF per selected page"
+                                    } else {
+                                        "Combines selected pages into a single PDF"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = state.splitSelectedAsIndividual,
+                                onCheckedChange = { viewModel.setSplitSelectedAsIndividual(it) },
+                                modifier = Modifier.testTag("split_selected_individual_switch")
+                            )
+                        }
+                    }
+                }
+
+                PdfSplitMode.SPLIT_EVERY_N -> {
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Pages per Split File", style = MaterialTheme.typography.titleSmall)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf(1, 2, 5, 10).forEach { n ->
+                                    FilterChip(
+                                        selected = state.splitEveryNValue == n,
+                                        onClick = { viewModel.setSplitEveryNValue(n) },
+                                        label = { Text(if (n == 1) "Every 1" else "Every $n") },
+                                        modifier = Modifier.testTag("split_every_${n}_chip")
+                                    )
+                                }
+                            }
+                            val chunkCount = (totalPages + state.splitEveryNValue - 1) / state.splitEveryNValue
+                            Text(
+                                text = "Creates $chunkCount PDF file(s) from $totalPages pages",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                PdfSplitMode.CUSTOM_RANGES -> {
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            OutlinedTextField(
+                                value = state.splitCustomRangeText,
+                                onValueChange = { viewModel.updateSplitCustomRangeText(it) },
+                                label = { Text("Page Ranges (1–$totalPages)") },
+                                placeholder = { Text("e.g. 1-3, 5, 7-$totalPages") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("split_custom_range_input")
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Separate PDF per Range", style = MaterialTheme.typography.bodyLarge)
+                                    Text(
+                                        text = if (state.splitCustomAsSeparate) {
+                                            "Each comma-separated range becomes its own PDF"
+                                        } else {
+                                            "Combine all ranges into one PDF"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = state.splitCustomAsSeparate,
+                                    onCheckedChange = { viewModel.setSplitCustomAsSeparate(it) }
                                 )
                             }
                         }
@@ -747,7 +961,7 @@ private fun SplitPdfPanel(
                 OutlinedTextField(
                     value = state.splitOutputTitle,
                     onValueChange = { viewModel.updateSplitTitle(it) },
-                    label = { Text("Extracted PDF Name") },
+                    label = { Text("Base Output Name") },
                     singleLine = true,
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth()
@@ -755,9 +969,24 @@ private fun SplitPdfPanel(
             }
 
             item {
+                val canRun = when (state.splitMode) {
+                    PdfSplitMode.SELECTED_PAGES -> state.selectedSplitPageIndices.isNotEmpty()
+                    PdfSplitMode.CUSTOM_RANGES -> state.splitCustomRangeText.isNotBlank()
+                    else -> true
+                }
+                val buttonText = when (state.splitMode) {
+                    PdfSplitMode.EXTRACT_EVERY_PAGE -> "Extract All $totalPages Pages (1-by-1)"
+                    PdfSplitMode.SELECTED_PAGES -> if (state.splitSelectedAsIndividual) {
+                        "Extract ${state.selectedSplitPageIndices.size} Individual PDF(s)"
+                    } else {
+                        "Extract ${state.selectedSplitPageIndices.size} Page(s) as 1 PDF"
+                    }
+                    PdfSplitMode.SPLIT_EVERY_N -> "Split Every ${state.splitEveryNValue} Page(s)"
+                    PdfSplitMode.CUSTOM_RANGES -> "Split by Custom Ranges"
+                }
                 Button(
                     onClick = { viewModel.executeSplit(onSplitCreated) },
-                    enabled = state.selectedSplitPageIndices.isNotEmpty(),
+                    enabled = canRun && !state.isProcessing,
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = CobaltBlue),
                     modifier = Modifier
@@ -767,7 +996,66 @@ private fun SplitPdfPanel(
                 ) {
                     Icon(Icons.Filled.CallSplit, null)
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Extract ${state.selectedSplitPageIndices.size} Page(s)")
+                    Text(buttonText)
+                }
+            }
+
+            if (state.splitBatchOutputs.isNotEmpty()) {
+                item {
+                    Text(
+                        text = "Generated Split Files (${state.splitBatchOutputs.size})",
+                        style = MaterialTheme.typography.titleSmall,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                }
+                items(state.splitBatchOutputs) { output ->
+                    Card(
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        border = BorderStroke(
+                            1.dp,
+                            if (output.withinSizeLimit) MaterialTheme.colorScheme.outline else AccentAmber
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.PictureAsPdf,
+                                contentDescription = null,
+                                tint = if (output.withinSizeLimit) CobaltBlue else AccentAmber
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "${output.title}.pdf",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${output.pageCount} page(s) · ${FileShareHelper.formatFileSize(output.actualBytes)}" +
+                                        if (!output.withinSizeLimit) " · Over limit" else "",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (output.withinSizeLimit) MaterialTheme.colorScheme.onSurfaceVariant else AccentAmber
+                                )
+                            }
+                            if (output.docId != null) {
+                                TextButton(onClick = { onSplitCreated(output.docId) }) {
+                                    Text("Open")
+                                }
+                                IconButton(onClick = {
+                                    FileShareHelper.sharePdf(context, output.file, output.title)
+                                }) {
+                                    Icon(Icons.Filled.Share, contentDescription = "Share ${output.title}", tint = CobaltBlue)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

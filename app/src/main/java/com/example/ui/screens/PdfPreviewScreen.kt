@@ -12,11 +12,15 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
@@ -35,6 +39,7 @@ import androidx.compose.material.icons.filled.Draw
 import androidx.compose.material.icons.filled.DriveFileMove
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Highlight
 import androidx.compose.material.icons.filled.Lock
@@ -112,6 +117,7 @@ fun PdfPreviewScreen(
     viewModel: PdfPreviewViewModel,
     onBack: () -> Unit,
     onEditDocument: (Long) -> Unit,
+    onEditPdfPages: (Long) -> Unit,
     onOpenToolForDocument: (ActivePdfTool, Long) -> Unit
 ) {
     val context = LocalContext.current
@@ -166,6 +172,7 @@ fun PdfPreviewScreen(
             modifier = Modifier.testTag("pdf_preview_screen"),
             snackbarHost = { SnackbarHost(snackbarHostState) },
             containerColor = MaterialTheme.colorScheme.surfaceVariant,
+            contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
             topBar = {
                 TopAppBar(
                     title = {
@@ -239,6 +246,14 @@ fun PdfPreviewScreen(
                                     Icon(Icons.Filled.MoreVert, contentDescription = "More options")
                                 }
                                 DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                                    DropdownMenuItem(
+                                        text = { Text("Edit PDF Pages (Insert, Reorder, Crop)") },
+                                        leadingIcon = { Icon(Icons.Filled.EditNote, null, tint = CobaltBlue) },
+                                        onClick = {
+                                            menuExpanded = false
+                                            onEditPdfPages(docWithPages.document.id)
+                                        }
+                                    )
                                     DropdownMenuItem(
                                         text = { Text("Rotate, Reorder & Delete Pages") },
                                         leadingIcon = { Icon(Icons.Filled.SwapVert, null) },
@@ -398,10 +413,10 @@ fun PdfPreviewScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 PreviewBottomAction(
-                                    icon = Icons.Filled.SwapVert,
-                                    label = "Pages",
-                                    testTag = "preview_action_organize",
-                                    onClick = { onOpenToolForDocument(ActivePdfTool.ORGANIZE_PAGES, docWithPages.document.id) }
+                                    icon = Icons.Filled.EditNote,
+                                    label = "Edit PDF",
+                                    testTag = "preview_action_edit_pdf",
+                                    onClick = { onEditPdfPages(docWithPages.document.id) }
                                 )
                                 PreviewBottomAction(
                                     icon = Icons.Filled.TextFields,
